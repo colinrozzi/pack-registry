@@ -1,6 +1,8 @@
 //! The app, between hosts: each a runtime with the root actor, and its node and core as children, syncing
 //! over loopback; and a peer that isn't one, and sends what it shouldn't.
 
+mod stalls;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -263,4 +265,25 @@ async fn someone_else_follows_a_packs_ntwk_and_releases_in_it() {
     assert_eq!((r.author.as_str(), r.kind.as_str(), got.as_slice()), (b.app.key(), "module", module.as_slice()));
     let why = a.app.publish(&p, "list", "1", "module", b"other", "").await.unwrap_err();
     assert!(why.contains(&format!("released already, and a version is released once: it's pack:sha256:{}", r.hash)), "{why}");
+}
+
+/// A node of mine that stops reading holds up no other of mine: another connects, gets everything, and is
+/// heard. One whose ntwk is older is dropped first, which takes a little longer
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_stops_reading_holds_up_no_other() {
+    for before in [false, true] {
+        let keys = tempfile::tempdir().unwrap();
+        let (k, b) = tokio::join!(node(keys.path()), node(keys.path()));
+        let p = released(&k.app, b"one").await;
+        // releases with more to them, in all, than the sockets hold
+        let manifest = format!("# {}\n", "x".repeat(900 << 10));
+        for n in 0..7 {
+            k.app.publish(&p, "big", &format!("1.{n}.0"), "actor", b"one", &manifest).await.unwrap();
+        }
+        until(&k.app, &p, 9).await;
+        let _stopped = stalls::stops_reading(keys.path(), k.app.listen(), before).await;
+        b.app.add_peer(k.app.listen()).await.unwrap();
+        until(&b.app, &p, 9).await;
+        assert_eq!(fetch(&b.app, "pack:counter@1.2.0").await.unwrap().1, b"one");
+    }
 }

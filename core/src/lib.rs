@@ -44,6 +44,8 @@ fn tcp_listen(address: String) -> Result<String, String>;
 fn tcp_activate(conn: String) -> Result<(), String>;
 #[import(module = "theater:simple/tcp", name = "set-active")]
 fn tcp_set_active(conn: String, mode: String) -> Result<(), String>;
+#[import(module = "theater:simple/tcp", name = "set-write-timeout")]
+fn tcp_set_write_timeout(ms: u64) -> Result<(), String>;
 #[import(module = "theater:simple/tcp", name = "send")]
 fn tcp_send(conn: String, data: Vec<u8>) -> Result<u64, String>;
 #[import(module = "theater:simple/tcp", name = "close")]
@@ -103,6 +105,11 @@ fn sync_stored(events: Value) -> Value;
 fn sync_refresh() -> Value;
 #[import(module = "ntwk:sync/protocol", name = "peers")]
 fn sync_peers() -> Value;
+
+/// How long a send may take. The protocol sends a peer only what it says it takes, which the sockets
+/// hold, so only one that doesn't say (its ntwk is older) and isn't reading gets here: while it does,
+/// every other peer waits, so it's soon dropped. Well under the 30 s a caller of this actor waits
+const SEND_MS: u64 = 10_000;
 
 struct Peer {
     address: String,
@@ -203,8 +210,15 @@ fn known() -> BTreeSet<String> {
 
 fn send(conn: &str, data: Vec<u8>) {
     if let Err(e) = tcp_send(conn.to_string(), data) {
-        log(format!("packs-core: send on {}: {}", conn, e));
+        drop_conn(conn, &format!("send: {}", e));
     }
+}
+
+fn drop_conn(conn: &str, why: &str) {
+    log(format!("packs-core: dropping {}: {}", conn, why));
+    let _ = tcp_close(conn.to_string());
+    sync_closed(conn.to_string());
+    forget(conn);
 }
 
 fn act(out: Value) {
@@ -212,11 +226,7 @@ fn act(out: Value) {
         send(&text(field(m, "conn")), u8s(field(m, "data")));
     }
     for close in items(field(&out, "close")) {
-        let conn = text(field(close, "conn"));
-        log(format!("packs-core: dropping {}: {}", conn, text(field(close, "why"))));
-        let _ = tcp_close(conn.clone());
-        sync_closed(conn.clone());
-        forget(&conn);
+        drop_conn(&text(field(close, "conn")), &text(field(close, "why")));
     }
 }
 
@@ -520,7 +530,7 @@ fn reached(ntwk: String, id: String, key: String) -> Value {
             };
             let active = items(field(p, "scopes")).iter().any(|sc| text(Some(sc)) == ntwk);
             if active && (key.is_empty() || key == theirs) {
-                let _ = tcp_send(text(field(p, "conn")), format!("{}\n{}", ask.len(), ask).into_bytes());
+                send(&text(field(p, "conn")), format!("{}\n{}", ask.len(), ask).into_bytes());
             }
         }
         false
@@ -536,6 +546,7 @@ fn setup(node: String, listen: String) -> Value {
         STATE.set(State { peers: Vec::new(), frames: BTreeMap::new(), seeking: Seeking::default(), kept: BTreeSet::new(), whole: BTreeMap::new(), trouble: None });
         register()?;
         let me = rules_setup(node, self_id())?;
+        tcp_set_write_timeout(SEND_MS)?;
         tcp_listen(listen.clone()).map_err(|e| format!("listening on {}: {}", listen, e))?;
         log(format!("packs-core: {} syncing on {}", &me[..8], listen));
         Ok(me)
