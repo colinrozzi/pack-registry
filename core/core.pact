@@ -1,6 +1,6 @@
 // The packs core: one actor, this entry composed with packs-rules (what counts, and what names mean),
-// ntwk-sync (the protocol), ntwk-causal (events after their parents) and ntwk-client (the node), and with
-// packs-bytes built in (finding bytes). The entry owns the actor's surface: the interface commands and
+// ntwk-sync (the protocol), ntwk-causal (events after their parents), ntwk-client (the node), ntwk-accepting and
+// ntwk-quorum (what this node accepts, and what's final), and with packs-bytes built in (finding bytes). The entry owns the actor's surface: the interface commands and
 // other actors call (ntwk:packs/core), the one its host calls (ntwk:packs/peers), and Theater's callbacks
 // for its sync connections and its node's watch.
 //
@@ -26,8 +26,13 @@ record packs {
     author: string,
     // who may release what, besides its author
     publishers: list<publisher>,
+    // the member nodes its genesis names, by their keys, and how many of them make a tag final. 0: none
+    quorum: u32,
+    members: list<string>,
     // the events that count so far
     events: u32,
+    // and what's here of its members' accepting ntwks
+    accepts: u32,
     // false while it's being followed and its genesis hasn't arrived
     here: bool,
 }
@@ -47,6 +52,22 @@ record release {
     manifest: string,
     // this version was released as something else too: it can't be loaded by its name
     clashes: bool,
+}
+
+// a tag of a pack that counts, and that stands: what the tag means now, or one that isn't final and that none
+// of its others follows
+record tag {
+    id: string,
+    ntwk: string,
+    author: string,
+    pack: string,
+    tag: string,
+    // the release it names, by its event, and that one's version and hash
+    release: string,
+    version: string,
+    hash: string,
+    // enough members have accepted it: that can't be undone, but a tag that follows it can take its place
+    final: bool,
 }
 
 record stored-event {
@@ -137,12 +158,14 @@ imports {
         key: func(name: string) -> result<string, string>,
         ntwks: func() -> list<packs>,
         releases: func(ntwk: string) -> result<list<release>, string>,
+        tags: func(ntwk: string) -> result<list<tag>, string>,
         find: func(ntwk: string, name: string) -> result<list<release>, string>,
         naming: func(piece: string) -> list<string>,
-        start: func(name: string, key-name: string) -> result<string, string>,
+        start: func(name: string, members: list<string>, quorum: u32, key-name: string) -> result<string, string>,
         publisher: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
         remove: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
         release: func(ntwk: string, pack: string, version: string, kind: string, hash: string, pieces: list<string>, manifest: string, key-name: string) -> result<string, string>,
+        tag: func(ntwk: string, pack: string, tag: string, version: string, key-name: string) -> result<string, string>,
         follow: func(ntwk: string) -> result<_, string>,
         held: func(id: string) -> bool,
         noted: func(message: list<u8>) -> noted,
@@ -167,9 +190,11 @@ exports {
     ntwk:packs/core.ntwks: func() -> result<list<packs>, string>,
     // a packs ntwk's releases, by pack and then in order
     ntwk:packs/core.releases: func(ntwk: string) -> result<list<release>, string>,
+    // its tags that stand, by pack and tag: first the final one, if there is one
+    ntwk:packs/core.tags: func(ntwk: string) -> result<list<tag>, string>,
 
-    // Get a pack here, by `pack:<name>@<version>` or `pack:sha256:<hex>`, in a packs ntwk ("": the one there
-    // is, or for a hash any). It asks for what's missing and answers at once: call it until it answers
+    // Get a pack here, by `pack:<name>@<version>`, `pack:<name>:<tag>` or `pack:sha256:<hex>`, in a packs ntwk
+    // ("": the one there is, or for a hash any). A tag means the last one that's final. It asks for what's missing and answers at once: call it until it answers
     // the release. It's an error if there's no such release, or a version of different things, or no peer
     // that's connected has the bytes: then calling again asks them all again
     ntwk:packs/core.fetch: func(ntwk: string, name: string) -> result<fetched, string>,
@@ -182,8 +207,11 @@ exports {
     ntwk:packs/core.release: func(ntwk: string, pack: string, version: string, kind: string, pieces: list<string>, manifest: string, key-name: string) -> result<string, string>,
 
     // These write an event too, signed with one of my keys, by its name, and answer its id. Start a
-    // packs ntwk: that's its id
-    ntwk:packs/core.start: func(name: string, key-name: string) -> result<string, string>,
+    // packs ntwk: that's its id. Its tags are final once `quorum` of the member nodes (by their keys, 64 hex)
+    // accept them: more than half; 0 is the least that is. With no members it can't have tags
+    ntwk:packs/core.start: func(name: string, members: list<string>, quorum: u32, key-name: string) -> result<string, string>,
+    // have a tag of a pack name this version, from now on: as its creator, or a publisher of that pack
+    ntwk:packs/core.tag: func(ntwk: string, pack: string, tag: string, version: string, key-name: string) -> result<string, string>,
     // its creator lets a key release a pack, or no longer
     ntwk:packs/core.publisher: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
     ntwk:packs/core.remove: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,

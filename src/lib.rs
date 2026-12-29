@@ -41,8 +41,13 @@ pub struct Packs {
     /// its creator, who says who may release what, and may release anything
     pub author: String,
     pub publishers: Vec<Publisher>,
+    /// how many of its members make a tag final (0: it has none), and their nodes' keys
+    pub quorum: u32,
+    pub members: Vec<String>,
     /// how many events count so far
     pub events: u32,
+    /// and how much is here of its members' accepting ntwks
+    pub accepts: u32,
     /// false while it's being followed and hasn't arrived
     pub here: bool,
 }
@@ -65,6 +70,23 @@ pub struct Release {
     pub manifest: String,
     /// its version was released as something else too, so it goes by its hash only
     pub clashes: bool,
+}
+
+/// A tag of a pack that stands: what it means now, or one that isn't final, and that none of its others follows
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Tag {
+    pub id: String,
+    pub ntwk: String,
+    pub author: String,
+    pub pack: String,
+    pub tag: String,
+    /// the release it names: its event, its version, and the sha256 of its bytes
+    pub release: String,
+    pub version: String,
+    pub hash: String,
+    /// enough members accepted it
+    #[serde(rename = "final")]
+    pub is_final: bool,
 }
 
 /// How far a fetch is
@@ -296,6 +318,9 @@ impl App {
                 name: string(field(p, "name")),
                 author: string(field(p, "author")),
                 publishers: publishers(p),
+                quorum: u32_of(field(p, "quorum")),
+                members: items(field(p, "members")).iter().map(|m| string(Some(m))).collect(),
+                accepts: u32_of(field(p, "accepts")),
                 events: u32_of(field(p, "events")),
                 here: is(field(p, "here")),
             })
@@ -308,9 +333,36 @@ impl App {
         Ok(items(Some(&v)).iter().map(release).collect())
     }
 
-    /// Start a packs ntwk: answers its id
-    pub async fn start(&self, name: &str) -> Result<String, String> {
-        self.call("start", vec![s(name), self.writes_with()]).await.map(text)
+    /// Its tags that stand, by pack and tag: first the final one, if there is one
+    pub async fn tags(&self, ntwk: &str) -> Result<Vec<Tag>, String> {
+        let v = self.call("tags", vec![s(ntwk)]).await?;
+        Ok(items(Some(&v))
+            .iter()
+            .map(|t| Tag {
+                id: string(field(t, "id")),
+                ntwk: string(field(t, "ntwk")),
+                author: string(field(t, "author")),
+                pack: string(field(t, "pack")),
+                tag: string(field(t, "tag")),
+                release: string(field(t, "release")),
+                version: string(field(t, "version")),
+                hash: string(field(t, "hash")),
+                is_final: is(field(t, "final")),
+            })
+            .collect())
+    }
+
+    /// Start a packs ntwk: answers its id. Its tags are final once `quorum` of the `members` accept them, nodes by
+    /// their keys (0: the least that's more than half). With none it can't have tags
+    pub async fn start(&self, name: &str, members: &[String], quorum: u32) -> Result<String, String> {
+        let members = members.iter().map(|m| s(m)).collect();
+        self.call("start", vec![s(name), list(ValueType::String, members), Value::U32(quorum), self.writes_with()]).await.map(text)
+    }
+
+    /// Have a tag of a pack name this version, from now on. Answers the event's id: it's final once enough
+    /// members have accepted it
+    pub async fn tag(&self, ntwk: &str, pack: &str, tag: &str, version: &str) -> Result<String, String> {
+        self.call("tag", vec![s(ntwk), s(pack), s(tag), s(version), self.writes_with()]).await.map(text)
     }
 
     /// As a packs ntwk's creator, let a key release a pack, or no longer (`may`)
@@ -332,8 +384,8 @@ impl App {
         self.call("follow", vec![s(ntwk)]).await.map(|_| ())
     }
 
-    /// Ask for what's missing of a pack (`pack:<name>@<version>` or `pack:sha256:<hex>`), and answer how far it
-    /// is: ask again until it has the release. `ntwk` is "" for the one there is
+    /// Ask for what's missing of a pack (`pack:<name>@<version>`, `pack:<name>:<tag>` or `pack:sha256:<hex>`), and
+    /// answer how far it is: ask again until it has the release. `ntwk` is "" for the one there is
     pub async fn fetch(&self, ntwk: &str, name: &str) -> Result<Fetched, String> {
         let v = self.call("fetch", vec![s(ntwk), s(name)]).await?;
         let got = match field(&v, "release") {
@@ -363,6 +415,14 @@ impl App {
     /// The key it writes with: mine, or its identity's
     pub async fn author(&self) -> Result<String, String> {
         self.call("key", vec![self.writes_with()]).await.map(text)
+    }
+
+    /// The key of the node that stays up in this home, which it's named by as a member. Its folder has the key's
+    /// name; it has none until it has run
+    pub async fn node_key(&self, home: &Path) -> Result<String, String> {
+        let path = home.join("node/key");
+        let name = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}: no node has stayed up in this home yet, as `pack-registry keep` or a keeper has it", path.display()))?;
+        self.call("key", vec![s(name.trim())]).await.map(text)
     }
 
     /// Whether another node holds this event of a packs ntwk: one with this key, or any if none. It's

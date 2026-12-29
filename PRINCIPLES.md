@@ -32,9 +32,36 @@ A release that follows one of the same pack and version doesn't count. Two made 
 in type, hash or manifest, that version is an error that lists them.
 
 **So:** nothing settles such a version, a third release neither. Its packs go by their hashes, and the publisher
-releases another version. There's no "latest": it would depend on what a node has synced.
+releases another version.
 
 *Proposed in ticket t-30076e12b91d; built as it says in ticket t-4d75aa.*
+
+## A tag is an event the publisher moves, final at a quorum
+
+`<pack>:latest` is a `tag` event, by the pack's creator or a publisher of it (Colin: "named deployments like
+<project-name>:latest"). This replaces "there's no latest". A node accepts a tag for a name only if it descends from the
+one it accepts now, or it has none yet. It's final once a threshold of the member nodes that the genesis names, more than
+half, have accepted it. `pack:<name>:<tag>` means the last final one, and nothing else.
+
+**Why:** Colin: "ordering is determined by ancestry, there is no need for a 'behind' to ever exist".
+
+**So:** a split blocks nothing. The next tag follows what its writer had seen, so every node accepts it as a move ("the
+ntwk just keeps moving"). [ntwk's QUORUM.md](https://github.com/colinrozzi/ntwk/blob/main/docs/proposals/QUORUM.md)
+has the rule. The first quorum is three nodes on one Mac, 2 of 3.
+
+*Colin, 2026-12-28 (ticket t-afb2c798e371).*
+
+Decided in building, in that ticket:
+
+- **A tag names a release by its event**, not by its version. A version can turn out to be released as two things at
+  once, and then the same final tag would load something else on two nodes.
+- **A rival counts on every node, also where it isn't accepted.** Only the node's output leaves it out. So what's written
+  next follows all the rivals its writer holds, and settles them.
+- **A node reads from its store what it accepted before it accepts another tag.** Which rival came first follows from
+  no event, and one that forgot could accept both. If it can't read that, it accepts none until it's started again.
+- **The members' accepting ntwks sync wherever the packs ntwk does**, each a scope of its own, as every ntwk is. Nodes
+  that aren't members keep theirs. Every node works out what's final for itself, so the consensus ntwk isn't synced.
+- **A packs ntwk without members has no tags**, as none could be final.
 
 ## Let and removed at once is removed
 
@@ -116,7 +143,8 @@ have your packs ntwks, and send events of them, which count or don't by the rule
 
 ## Every node writes what the rules accept
 
-As ntwk's docs/ACCEPTING.md says: an accepting ntwk for each packs ntwk, signed with the node's key, not synced.
+As ntwk's accepting/README.md says: an accepting ntwk for each packs ntwk, signed with the node's key, and synced only if
+the node is a member of it.
 
 **So:** **a change to what counts needs a new version in `RULES`** (rules/src/lib.rs), which makes it a new output.
 

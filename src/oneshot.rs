@@ -11,12 +11,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use pack_registry::names::find_ntwk;
-use pack_registry::{App, Identity, Options, Packs, Release, UNLISTED};
+use pack_registry::{App, Identity, Options, Packs, Release, Tag, UNLISTED};
 use tokio::time::sleep;
 
 use crate::{home, USAGE};
 
-pub const COMMANDS: [&str; 8] = ["me", "new", "follow", "ls", "publish", "get", "publisher", "remove"];
+pub const COMMANDS: [&str; 9] = ["me", "new", "follow", "ls", "publish", "tag", "get", "publisher", "remove"];
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -35,6 +35,11 @@ struct Args {
     identity: Option<Identity>,
     /// the packs ntwk: its name, or the start of its id
     ntwk: Option<String>,
+    /// me's: the node's that stays up here
+    node: bool,
+    // new's
+    members: Vec<String>,
+    quorum: u32,
     // publish's
     name: Option<String>,
     version: Option<String>,
@@ -46,7 +51,7 @@ struct Args {
 }
 
 fn parse(command: &str, args: &[&str]) -> Result<Args, String> {
-    let mut a = Args { json: false, timeout: DEFAULT_TIMEOUT, identity: None, ntwk: None, name: None, version: None, manifest: None, out: None, words: Vec::new() };
+    let mut a = Args { json: false, timeout: DEFAULT_TIMEOUT, identity: None, ntwk: None, node: false, members: Vec::new(), quorum: 0, name: None, version: None, manifest: None, out: None, words: Vec::new() };
     let mut it = args.iter();
     while let Some(&arg) = it.next() {
         if !arg.starts_with('-') {
@@ -61,6 +66,15 @@ fn parse(command: &str, args: &[&str]) -> Result<Args, String> {
                 a.identity = Some(Identity::named(&who).ok_or(format!("--as is runner or coordinator, not {who}"))?);
             }
             "--in" if !matches!(command, "me" | "new" | "follow") => a.ntwk = Some(value()?),
+            "--node" if command == "me" => a.node = true,
+            "--member" if command == "new" => {
+                let k = value()?.to_ascii_lowercase();
+                a.members.push(Some(k).filter(|k| is_key(k)).ok_or("--member is a node's key, 64 hex: `pack-registry me --node` says it")?);
+            }
+            "--quorum" if command == "new" => {
+                let v = value()?;
+                a.quorum = v.parse().ok().filter(|n| *n > 0).ok_or(format!("--quorum is a number of members, not {v}"))?;
+            }
             "--name" if command == "publish" => a.name = Some(value()?),
             "--version" if command == "publish" => a.version = Some(value()?),
             "--manifest" if command == "publish" => a.manifest = Some(value()?),
@@ -78,6 +92,7 @@ fn parse(command: &str, args: &[&str]) -> Result<Args, String> {
         ("new" | "follow" | "get", n) => n == 1,
         ("publish", n) => n == 1 && a.name.is_some() && a.version.is_some(),
         ("publisher" | "remove", n) => n == 2,
+        ("tag", n) => n == 3,
         _ => false,
     };
     if !right {
@@ -134,7 +149,7 @@ async fn run(command: &str, args: &Args, waiting: &RefCell<String>) -> Result<()
     let app = App::run_spare(opts).await?;
     let words: Vec<&str> = args.words.iter().map(|w| w.as_str()).collect();
     if command == "me" {
-        let key = app.author().await?;
+        let key = if args.node { app.node_key(&home()).await? } else { app.author().await? };
         return print(args.json, &key, || println!("{key}")).map_err(Failed::from);
     }
 
@@ -163,7 +178,7 @@ async fn run(command: &str, args: &Args, waiting: &RefCell<String>) -> Result<()
             return Err(Failed::Alone("no other node of yours is up here".to_string()));
         }
         let id = if command == "new" {
-            app.start(words[0]).await?
+            app.start(words[0], &args.members, args.quorum).await?
         } else {
             let id = words[0].to_ascii_lowercase();
             app.follow(&id).await?;
@@ -193,6 +208,10 @@ async fn run(command: &str, args: &Args, waiting: &RefCell<String>) -> Result<()
         let r = app.releases(&packs.id).await?.into_iter().find(|r| r.id == id).ok_or("it's written, but doesn't count: this version was released, or you were removed, at the same moment".to_string())?;
         return print(args.json, &r, || print_release(&r)).map_err(Failed::from);
     }
+    if command == "tag" {
+        let t = tag(&app, packs, words[0], words[1], words[2], now).await?;
+        return print(args.json, &t, || print_tag(&t)).map_err(Failed::from);
+    }
     let (pack, key, may) = (words[0], key(words[1], &me)?, command == "publisher");
     // so already: nothing to write
     let is = packs.author == key || packs.publishers.iter().any(|p| p.pack == pack && p.key == key);
@@ -204,6 +223,31 @@ async fn run(command: &str, args: &Args, waiting: &RefCell<String>) -> Result<()
     }
     let packs = app.ntwks().await?.into_iter().find(|p| p.id == packs.id).ok_or("the packs ntwk is gone".to_string())?;
     print(args.json, &packs, || print_packs(&packs)).map_err(Failed::from)
+}
+
+/// Have a tag name a version, and wait until it's final: until then the name means what it did
+async fn tag(app: &App, packs: &Packs, pack: &str, tag: &str, version: &str, now: impl Fn(String)) -> Result<Tag, String> {
+    let stand = || async { Ok::<_, String>(app.tags(&packs.id).await?.into_iter().filter(|t| t.pack == pack && t.tag == tag).collect::<Vec<_>>()) };
+    // so already, and nothing beside it to settle: nothing to write
+    if let [t] = stand().await?.as_slice() {
+        if t.is_final && t.version == version {
+            return Ok(t.clone());
+        }
+    }
+    let id = app.tag(&packs.id, pack, tag, version).await?;
+    reached(app, &packs.id, &id, None, &now).await?;
+    now(format!(
+        "it's written, but isn't final: {} of the {} members have to accept it, and haven't yet, as far as this node knows. Fewer may be up, or have taken another tag made at the same moment: tagging again settles that",
+        packs.quorum,
+        packs.members.len()
+    ));
+    loop {
+        match stand().await?.into_iter().find(|t| t.id == id) {
+            Some(t) if t.is_final => return Ok(t),
+            Some(_) => sleep(POLL).await,
+            None => return Err("it's written, but doesn't stand: another tag followed it already, or you were removed at the same moment".to_string()),
+        }
+    }
 }
 
 /// Wait until this node's core has placed an event it wrote, and another node has it
@@ -219,9 +263,13 @@ async fn reached(app: &App, ntwk: &str, event: &str, whose: Option<&str>, now: i
 fn key(k: &str, me: &str) -> Result<String, String> {
     match k.to_ascii_lowercase() {
         k if k == "me" => Ok(me.to_string()),
-        k if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(k),
+        k if is_key(&k) => Ok(k),
         _ => Err(format!("{k} isn't a key: 64 hex")),
     }
+}
+
+fn is_key(k: &str) -> bool {
+    k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 // ── packs ───────────────────────────────────────────────────────────────────
@@ -267,6 +315,7 @@ async fn ls(app: &App, args: &Args) -> Result<(), Failed> {
         #[serde(flatten)]
         packs: Packs,
         releases: Vec<Release>,
+        tags: Vec<Tag>,
     }
     let mut ntwks = app.ntwks().await?;
     ntwks.retain(|p| p.here);
@@ -280,13 +329,16 @@ async fn ls(app: &App, args: &Args) -> Result<(), Failed> {
     for mut packs in ntwks {
         let mut releases = app.releases(&packs.id).await?;
         releases.retain(|r| wanted.is_none_or(|w| r.pack == *w));
+        let mut tags = app.tags(&packs.id).await?;
+        tags.retain(|t| wanted.is_none_or(|w| t.pack == *w));
         packs.publishers.retain(|p| wanted.is_none_or(|w| p.pack == *w));
-        all.push(Listed { packs, releases });
+        all.push(Listed { packs, releases, tags });
     }
     print(args.json, &all, || {
         for l in &all {
             print_packs(&l.packs);
             l.releases.iter().for_each(print_release);
+            l.tags.iter().for_each(print_tag);
         }
     })
     .map_err(Failed::from)
@@ -330,9 +382,16 @@ fn line(x: &str) -> String {
 
 fn print_packs(p: &Packs) {
     println!("{}  {}  by {}", line(&p.name), p.id, p.author);
+    if p.quorum > 0 {
+        println!("  tags are final at {} of {} members: {}", p.quorum, p.members.len(), p.members.iter().map(|m| &m[..8]).collect::<Vec<_>>().join(", "));
+    }
     for x in &p.publishers {
         println!("  publisher of {}: {}", x.pack, x.key);
     }
+}
+
+fn print_tag(t: &Tag) {
+    println!("  pack:{}:{}  is {}  {}  pack:sha256:{}  by {}", t.pack, t.tag, t.version, if t.is_final { "final" } else { "not final" }, t.hash, &t.author[..8]);
 }
 
 fn print_release(r: &Release) {
@@ -351,7 +410,15 @@ mod tests {
         assert_eq!((a.manifest.as_deref(), a.ntwk.as_deref(), a.words), (Some("m.toml"), Some("mine"), vec!["counter.wasm".to_string()]));
         let a = parse("get", &["pack:counter@1.2.0", "-o", "c.wasm", "--timeout", "5"]).unwrap();
         assert_eq!((a.out.as_deref(), a.timeout), (Some("c.wasm"), Duration::from_secs(5)));
+        let k = "ab".repeat(32);
+        let a = parse("new", &["ours", "--member", &k, "--member", &k.to_uppercase(), "--quorum", "2"]).unwrap();
+        assert_eq!((a.members, a.quorum), (vec![k.clone(), k], 2));
+        assert!(parse("me", &["--node"]).unwrap().node && parse("tag", &["a", "latest", "1"]).is_ok());
         for (command, args) in [
+            ("tag", vec!["a", "latest"]),
+            ("new", vec!["ours", "--member", "me"]),
+            ("new", vec!["ours", "--quorum", "0"]),
+            ("ls", vec!["--node"]),
             ("me", vec!["x"]),
             ("new", vec![]),
             ("new", vec!["mine", "--in", "x"]),

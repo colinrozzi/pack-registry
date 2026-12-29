@@ -59,7 +59,7 @@ fn wasm(len: usize) -> Vec<u8> {
 
 /// A packs ntwk on a node, with a pack released in it: its id
 async fn released(app: &App, data: &[u8]) -> String {
-    let p = app.start("ours").await.unwrap();
+    let p = app.start("ours", &[], 0).await.unwrap();
     until(app, &p, 1).await;
     app.publish(&p, "counter", "1.2.0", "actor", data, "[[handler]]\ntype = \"rpc\"\n").await.unwrap();
     until(app, &p, 2).await;

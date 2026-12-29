@@ -1747,9 +1747,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "ntwk-accepting"
+version = "0.1.0"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+dependencies = [
+ "ntwk-event",
+]
+
+[[package]]
 name = "ntwk-event"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#737f5e9bb1afdc54cf6cebf4619e1f768e88b4ee"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
 dependencies = [
  "sha2",
 ]
@@ -1757,7 +1765,7 @@ dependencies = [
 [[package]]
 name = "ntwk-host"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#737f5e9bb1afdc54cf6cebf4619e1f768e88b4ee"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
 dependencies = [
  "serde",
  "theater",
@@ -1772,9 +1780,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntwk-quorum"
+version = "0.1.0"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+dependencies = [
+ "ntwk-accepting",
+ "ntwk-event",
+]
+
+[[package]]
 name = "ntwk-sync"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#737f5e9bb1afdc54cf6cebf4619e1f768e88b4ee"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
 dependencies = [
  "ed25519-dalek",
  "ntwk-event",
@@ -1783,7 +1800,7 @@ dependencies = [
 [[package]]
 name = "ntwk-syncer"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#737f5e9bb1afdc54cf6cebf4619e1f768e88b4ee"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
 dependencies = [
  "ntwk-host",
  "serde",
@@ -1880,8 +1897,10 @@ name = "pack-registry"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "ntwk-accepting",
  "ntwk-event",
  "ntwk-host",
+ "ntwk-quorum",
  "ntwk-sync",
  "ntwk-syncer",
  "packs-bytes",
