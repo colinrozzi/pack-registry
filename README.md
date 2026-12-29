@@ -1,2 +1,159 @@
 # pack-registry
-Packs distributed as a ntwk: releases synced like any ntwk, bytes fetched by hash
+
+Packs, distributed as a ntwk. A **pack** is what packr builds, an actor's wasm, or a Wisp module. Releasing one is
+writing an event, synced like any ntwk's; its bytes are fetched by hash, from whichever node has them.
+
+```sh
+./build.sh                                             # needs nix, nothing else (see Building)
+pack-registry keep                                     # a node that stays up (or a keeper runs it: below)
+
+pack-registry new packs                                # a packs ntwk: you say who may release what in it
+pack-registry publish counter.wasm --name counter --version 1.2.0 --manifest counter.toml
+pack-registry ls
+pack-registry get pack:counter@1.2.0 -o counter.wasm   # here, or on any machine that syncs with this one
+```
+
+This is step 1. Not yet: a keeper's list, `require` and `spawn-actor` taking `pack:` names. What they'd call is below
+(For other actors).
+
+## Commands
+
+| command | |
+|---|---|
+| `me` | your key, for someone to let publish (`--as`: that identity's) |
+| `new <name>` | start a packs ntwk. A machine mostly follows one |
+| `follow <id>` | have someone else's, by its id |
+| `ls [<pack>]` | what's released, and who may release it |
+| `publish <file> --name <pack> --version <version> [--manifest <toml>]` | release an actor's wasm, or a `.wisp` module |
+| `get <pack:...> [-o <file>]` | fetch a pack's bytes, and write them to a file. Without `-o` they're only kept here |
+| `publisher <pack> <key>` | as its creator, let a key release a pack |
+| `remove <pack> <key>` | and no longer |
+| `keep` | stay up, for the others to sync with |
+
+A pack goes by `pack:<name>@<version>`, or by its bytes, whoever released them: `pack:sha256:<hex>`. Names and
+versions are letters, digits and `. _ - +`, at most 64.
+
+- **A version is released once.** There's no "latest". If one was released as two different things at the same
+  moment, by nodes that couldn't know of each other, it's an error to get it, which lists them by their hashes.
+- **A manifest** is the actor's Theater manifest, for the grants it needs. Its `name`, `version` and `package` are left
+  out of the release, which says them. `ls --json` and `get --json` show it.
+- `--in <name|id>` says which packs ntwk, if you have more than one; `--json` prints the answer as JSON;
+  `--timeout <seconds>` is how long to wait, 60 if not said. A `get` that ran out goes on, the next time, from what it
+  got.
+- `--as runner` and `--as coordinator` sign as this machine's agent runner, or the session that hands out work to
+  agents, with their keys, as in ntwk-tickets and ntwk-chat. To release, they have to be let, too.
+- Exit codes: 0 done; 1 it failed, and stderr says why; 2 asked wrongly; 3 no other node is up that would have what's
+  written, and nothing was; 124 timed out, and stderr says at what.
+
+Each command is a node of its own for a moment: it catches up with the nodes it finds, does its one thing, waits
+until another node has what it wrote, and exits.
+
+**Where the bytes are:** in `~/.local/share/pack-registry/bytes`, which every node on this machine shares. What
+you publish is only there until someone gets it, so a node has to be up on this machine for others to. Nothing is
+deleted from it yet.
+
+### Under a keeper
+
+`nix build .#app` has the app without its host, for a keeper to run: `packs-app.wasm`, the root; the
+packages it spawns; and `ntwk-node.toml`. In a keeper it does what `pack-registry keep` does, in the same home, so only
+one of them runs at a time. To add it to a machine's:
+
+```sh
+nix build .#app -o ~/.local/share/keeper/packages/packs
+cat examples/keep.toml >> ~/.config/keeper/keep.toml      # and read it
+```
+
+and start the keeper again, as it reads its list once. One keeper has one `ntwk-node`, so its apps have to be built
+with the same ntwk (their flake.locks): it refuses a list with two.
+
+### Another machine
+
+Nodes find each other in a folder, `$NTWK_PEERS/packs` (`~/.local/share/ntwk/peers/packs`): each file in it is an
+address to sync with. For a node on another machine, forward a port to where it syncs, and list your end of that. A
+keeper's app always syncs at the address its list says (7804 in the example):
+
+```sh
+ssh -N -L 7904:127.0.0.1:7804 box                                # or one more -L on a tunnel you have
+echo 127.0.0.1:7904 > ~/.local/share/ntwk/peers/packs/box        # on this machine only
+```
+
+One direction is enough: events and bytes go both ways, and a command on the box gets what's on this machine, as its
+node asks the one that's connected. Nodes prove their keys, but don't encrypt: don't forward it over anything
+that doesn't.
+
+Your own nodes sync every packs ntwk with each other. Someone else's node has yours once it's told to `follow` its id,
+and yours has theirs in the same way. **Whoever can reach a node can have its packs ntwks**: they're there to be read.
+
+## For other actors
+
+The core's interface, `ntwk:packs/core` ([core/core.pact](core/core.pact)), is what the commands use, and what an
+actor that may call it can:
+
+```
+fetch(ntwk, name) -> { have, pieces, release }    ask for what's missing; call until it has the release
+piece(hash) -> bytes                              each of the release's pieces in turn is the pack
+keep(piece) -> hash                               to release one: keep its pieces,
+release(ntwk, pack, version, type, pieces, manifest, key-name) -> id        and then write the event
+```
+
+`ntwk` is `""` for the one there is. `ntwk:packs/app.core` answers which actor the core is.
+
+## How it's put together
+
+It's made as [ntwk-tickets](https://github.com/colinrozzi/ntwk-tickets) is: a process with one Theater runtime in it
+(`src/runtime.rs`), or a keeper, runs one actor, the root, which spawns the rest with a share of its grant:
+
+```text
+packs-app                   app/              granted in src/runtime.rs, or a keeper's list
+  ├── ntwk-node             ntwk's node/manifest.toml: its store, and a key of its own
+  └── packs-core            core/manifest.toml: your key and its node's, the bytes folder, listening where it syncs
+```
+
+```
+app/     the root actor: the tree above, and restarts
+rules/   packs-rules, a package: the events, which count, what a name means, the sync policy
+bytes/   packs-bytes, a crate with no I/O: pieces, the two messages about them, whom to ask next
+core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal and ntwk-client into
+         one actor, with packs-bytes built in
+src/     the host: runtime.rs (the runtime and the root), lib.rs (App: running it, calling the core),
+         main.rs (keep), oneshot.rs (the commands), names.rs
+tests/   rules.rs, what counts, in several orders; core.rs, apps syncing, and peers that lie;
+         commands.rs, the binary's commands, and two keepers
+```
+
+The events' bodies, and which of them count, are in [rules/rules.pact](rules/rules.pact); how bytes travel is in
+[bytes/src/lib.rs](bytes/src/lib.rs). [PRINCIPLES.md](PRINCIPLES.md) has what was decided, and why.
+
+A home has `bytes/`; `node/` and `lock`, `keep`'s or the keeper's; and `spare/1`, `spare/2`, ..., a node for each command
+that runs at once. It's `$PACK_REGISTRY_HOME`, or `~/.local/share/pack-registry`.
+
+## Building
+
+```sh
+./build.sh                                             # target/release/pack-registry: needs nix, nothing else
+nix build                                              # the same, in result/bin/
+nix develop .#test -c cargo test --release             # the tests, after ./build.sh
+(cd bytes && nix develop .. -c cargo test)             # and those of finding bytes
+```
+
+The `test` shell has a keeper, and the app as nix builds it from what git tracks here: `git add` a new file first.
+
+ntwk's and Theater's crates are git dependencies, pinned by the Cargo.locks. The wasms the core is composed with, and
+the node that ntwk-host embeds, are packages of ntwk's flake, pinned by flake.lock at the same revision (checked).
+`tools/update-deps.sh` takes the newest of them all. To change ntwk or Theater with it, checked out beside this repo:
+
+```sh
+tools/local-deps.sh on
+./build.sh
+nix develop .#test $(tools/local-deps.sh args) -c cargo test --release
+tools/local-deps.sh off
+```
+
+It works as in ntwk-tickets (see its README).
+
+## Not yet
+
+- Steps 2 and 3: `pack:` names in a keeper's list, `require` and `spawn-actor`; and a first real release.
+- Deleting bytes no one needs any more.
+- A key that was stolen can sign a release that doesn't follow its removal, and it counts. `pack:sha256:` isn't
+  affected. Refusing one takes nodes that agree: a quorum (ticket t-0b8bcf).

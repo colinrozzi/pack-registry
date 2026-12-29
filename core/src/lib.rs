@@ -1,0 +1,683 @@
+//! The packs core's entry: see core.pact. It holds none of a packs ntwk's state (packs-rules does); it owns
+//! the connections, the files, what's being sought, and the order things happen in:
+//!
+//! - a watch notification goes to the rules; if the sync policy changed (a packs ntwk arrived) the protocol
+//!   refreshes; the new events are pushed.
+//! - bytes from a peer are taken apart into frames. The ones about pieces are answered here, once the
+//!   peer has proved its key; the rest go to the protocol, and what it answers goes back out.
+//!
+//! The protocol calls into the rules (ntwk:sync/app) while it runs: nothing here holds state
+//! across a call into another package.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use packr_guest::{export, import, pack_types, Value, ValueType};
+use packs_bytes::{ask, bytes, is_hash, sha256, Do, Frame, Frames, Hash, Seeking, PIECE};
+use theater_guest::StateCell;
+
+packr_guest::setup_guest!();
+
+pack_types!(file = "core.pact");
+
+/// How far a peer may ask on for a piece this node wants: to its own peers. A command's node knows only
+/// this machine's, which know the others
+const HOPS: u32 = 1;
+
+#[import(module = "theater:simple/self", name = "log")]
+fn log(msg: String);
+#[import(module = "theater:simple/self", name = "self")]
+fn self_id() -> String;
+
+#[import(module = "theater:simple/tcp", name = "connect")]
+fn tcp_connect(address: String) -> Result<String, String>;
+#[import(module = "theater:simple/tcp", name = "listen")]
+fn tcp_listen(address: String) -> Result<String, String>;
+#[import(module = "theater:simple/tcp", name = "activate")]
+fn tcp_activate(conn: String) -> Result<(), String>;
+#[import(module = "theater:simple/tcp", name = "set-active")]
+fn tcp_set_active(conn: String, mode: String) -> Result<(), String>;
+#[import(module = "theater:simple/tcp", name = "send")]
+fn tcp_send(conn: String, data: Vec<u8>) -> Result<u64, String>;
+#[import(module = "theater:simple/tcp", name = "close")]
+fn tcp_close(conn: String) -> Result<(), String>;
+
+#[import(module = "theater:simple/message-server-host", name = "register")]
+fn register() -> Result<(), String>;
+
+#[import(module = "theater:simple/filesystem", name = "read-file")]
+fn fs_read(path: String) -> Value;
+#[import(module = "theater:simple/filesystem", name = "write-file-durable")]
+fn fs_write(path: String, content: Vec<u8>) -> Value;
+
+#[import(module = "ntwk:packs/rules", name = "setup")]
+fn rules_setup(node: String, watcher: String) -> Result<String, String>;
+#[import(module = "ntwk:packs/rules", name = "me")]
+fn rules_me() -> String;
+#[import(module = "ntwk:packs/rules", name = "key")]
+fn rules_key(name: String) -> Result<String, String>;
+#[import(module = "ntwk:packs/rules", name = "ntwks")]
+fn rules_ntwks() -> Value;
+#[import(module = "ntwk:packs/rules", name = "releases")]
+fn rules_releases(ntwk: String) -> Value;
+#[import(module = "ntwk:packs/rules", name = "find")]
+fn rules_find(ntwk: String, name: String) -> Value;
+#[import(module = "ntwk:packs/rules", name = "naming")]
+fn rules_naming(piece: String) -> Vec<String>;
+#[import(module = "ntwk:packs/rules", name = "start")]
+fn rules_start(name: String, key_name: String) -> Result<String, String>;
+#[import(module = "ntwk:packs/rules", name = "publisher")]
+fn rules_publisher(ntwk: String, pack: String, key: String, key_name: String) -> Result<String, String>;
+#[import(module = "ntwk:packs/rules", name = "remove")]
+fn rules_remove(ntwk: String, pack: String, key: String, key_name: String) -> Result<String, String>;
+#[import(module = "ntwk:packs/rules", name = "release")]
+#[allow(clippy::too_many_arguments)]
+fn rules_release(ntwk: String, pack: String, version: String, kind: String, hash: String, pieces: Vec<String>, manifest: String, key_name: String) -> Result<String, String>;
+#[import(module = "ntwk:packs/rules", name = "follow")]
+fn rules_follow(ntwk: String) -> Result<(), String>;
+#[import(module = "ntwk:packs/rules", name = "held")]
+fn rules_held(id: String) -> bool;
+#[import(module = "ntwk:packs/rules", name = "noted")]
+fn rules_noted(message: Vec<u8>) -> Value;
+
+#[import(module = "ntwk:sync/protocol", name = "open")]
+fn sync_open(conn: String, initiator: bool) -> Value;
+#[import(module = "ntwk:sync/protocol", name = "closed")]
+fn sync_closed(conn: String) -> bool;
+#[import(module = "ntwk:sync/protocol", name = "receive")]
+fn sync_receive(conn: String, data: Vec<u8>) -> Value;
+#[import(module = "ntwk:sync/protocol", name = "stored")]
+fn sync_stored(events: Value) -> Value;
+#[import(module = "ntwk:sync/protocol", name = "refresh")]
+fn sync_refresh() -> Value;
+#[import(module = "ntwk:sync/protocol", name = "peers")]
+fn sync_peers() -> Value;
+
+struct Peer {
+    address: String,
+    conn: Option<String>,
+}
+
+struct State {
+    peers: Vec<Peer>,
+    /// what's come on each connection, and isn't a frame yet
+    frames: BTreeMap<String, Frames>,
+    seeking: Seeking,
+    /// the pieces read or written since this started, so known to be here and right
+    kept: BTreeSet<String>,
+    /// releases whose pieces are all here: whether they make its hash
+    whole: BTreeMap<String, bool>,
+    /// a piece came and couldn't be kept: the next fetch says so
+    trouble: Option<String>,
+}
+
+static STATE: StateCell<State> = StateCell::new();
+
+// ── values ──────────────────────────────────────────────────────────────────
+
+fn field<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    match v {
+        Value::Record { fields, .. } => fields.iter().find(|(n, _)| n == name).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn items(v: Option<&Value>) -> &[Value] {
+    match v {
+        Some(Value::List { items, .. }) => items,
+        _ => &[],
+    }
+}
+
+fn text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(x)) => x.clone(),
+        _ => String::new(),
+    }
+}
+
+fn answer(r: Result<Value, String>, ok_type: ValueType) -> Value {
+    match r {
+        Ok(v) => Value::Result { ok_type, err_type: ValueType::String, value: Ok(Box::new(v)) },
+        Err(e) => Value::Result { ok_type, err_type: ValueType::String, value: Err(Box::new(Value::String(e))) },
+    }
+}
+
+fn string(r: Result<String, String>) -> Value {
+    answer(r.map(Value::String), ValueType::String)
+}
+
+fn unit(r: Result<(), String>) -> Value {
+    if let Err(ref e) = r {
+        log(format!("packs-core: {}", e));
+    }
+    answer(r.map(|_| Value::Tuple(vec![])), ValueType::Tuple(vec![]))
+}
+
+fn listed(v: Value, t: &str) -> Value {
+    answer(Ok(v), ValueType::List(Box::new(ValueType::Record(t.to_string()))))
+}
+
+fn u8s(v: Option<&Value>) -> Vec<u8> {
+    items(v).iter().filter_map(|x| if let Value::U8(b) = x { Some(*b) } else { None }).collect()
+}
+
+fn ready() -> Result<(), String> {
+    if STATE.is_set() {
+        Ok(())
+    } else {
+        Err("packs core: not set up".to_string())
+    }
+}
+
+/// The peers that have proved their key: their connections, and the packs ntwks syncing on each
+fn proved() -> BTreeMap<String, Vec<String>> {
+    items(Some(&sync_peers()))
+        .iter()
+        .filter(|p| matches!(field(p, "key"), Some(Value::Option { value: Some(_), .. })))
+        .map(|p| (text(field(p, "conn")), items(field(p, "scopes")).iter().map(|x| text(Some(x))).collect()))
+        .collect()
+}
+
+// ── the protocol, on TCP ────────────────────────────────────────────────────
+
+fn send(conn: &str, data: Vec<u8>) {
+    if let Err(e) = tcp_send(conn.to_string(), data) {
+        log(format!("packs-core: send on {}: {}", conn, e));
+    }
+}
+
+fn act(out: Value) {
+    for m in items(field(&out, "send")) {
+        send(&text(field(m, "conn")), u8s(field(m, "data")));
+    }
+    for close in items(field(&out, "close")) {
+        let conn = text(field(close, "conn"));
+        log(format!("packs-core: dropping {}: {}", conn, text(field(close, "why"))));
+        let _ = tcp_close(conn.clone());
+        sync_closed(conn.clone());
+        forget(&conn);
+    }
+}
+
+fn forget(conn: &str) {
+    STATE.with_mut(|st| {
+        st.frames.remove(conn);
+        st.seeking.closed(conn);
+        for p in st.peers.iter_mut() {
+            if p.conn.as_deref() == Some(conn) {
+                p.conn = None;
+            }
+        }
+    });
+}
+
+fn connect_all() {
+    let todo: Vec<String> = STATE.with(|st| st.peers.iter().filter(|p| p.conn.is_none()).map(|p| p.address.clone()).collect());
+    for address in todo {
+        // not up: the next tick tries again
+        let Ok(conn) = tcp_connect(address.clone()) else { continue };
+        STATE.with_mut(|st| {
+            if let Some(p) = st.peers.iter_mut().find(|p| p.address == address) {
+                p.conn = Some(conn.clone());
+            }
+        });
+        STATE.with_mut(|st| st.frames.insert(conn.clone(), Frames::default()));
+        act(sync_open(conn.clone(), true));
+        if let Err(e) = tcp_set_active(conn.clone(), "active".to_string()) {
+            log(format!("packs-core: {}: {}", address, e));
+            sync_closed(conn.clone());
+            forget(&conn);
+        }
+    }
+}
+
+// ── bytes ───────────────────────────────────────────────────────────────────
+
+fn write_piece(hash: &str, data: Vec<u8>) -> Result<(), String> {
+    if let Value::Result { value: Err(e), .. } = fs_write(hash.to_string(), data) {
+        return Err(format!("keeping {}: {:?}", hash, e));
+    }
+    STATE.with_mut(|st| st.kept.insert(hash.to_string()));
+    Ok(())
+}
+
+/// A piece from this node's folder. One that isn't what its name says isn't here
+fn read_piece(hash: &str) -> Option<Vec<u8>> {
+    let data = match fs_read(hash.to_string()) {
+        Value::Result { value: Ok(v), .. } => Some(u8s(Some(&v))),
+        _ => None,
+    };
+    let right = data.filter(|d| sha256(d) == hash);
+    STATE.with_mut(|st| if right.is_some() { st.kept.insert(hash.to_string()) } else { st.kept.remove(hash) });
+    right
+}
+
+fn has_piece(hash: &str) -> bool {
+    STATE.with(|st| st.kept.contains(hash)) || read_piece(hash).is_some()
+}
+
+/// Ask for what's wanted, and answer those whose question has come to nothing
+fn seek() {
+    let proved = proved();
+    // looked up before: the rules aren't to be called while this holds its state
+    let wanted: BTreeMap<String, Vec<String>> = STATE
+        .with(|st| st.seeking.wanted())
+        .into_iter()
+        .map(|hash| {
+            let of = rules_naming(hash.clone());
+            let peers = proved.iter().filter(|(_, ntwks)| ntwks.iter().any(|n| of.contains(n))).map(|(conn, _)| conn.clone()).collect();
+            (hash, peers)
+        })
+        .collect();
+    let todo = STATE.with_mut(|st| st.seeking.next(|hash| wanted.get(hash).cloned().unwrap_or_default()));
+    do_all(todo);
+}
+
+fn do_all(todo: Vec<Do>) {
+    for x in todo {
+        match x {
+            Do::Ask { conn, hash, hops } => send(&conn, ask(&hash, hops)),
+            Do::Keep { hash, data } => {
+                if let Err(e) = write_piece(&hash, data) {
+                    log(format!("packs-core: {}", e));
+                    STATE.with_mut(|st| st.trouble = Some(e));
+                }
+            }
+            Do::Answer { conn, hash, found } => {
+                let data = if found { read_piece(&hash) } else { None };
+                send(&conn, bytes(&hash, &data.unwrap_or_default()));
+            }
+            Do::Wrong { conn, hash } => log(format!("packs-core: {} sent something that isn't {}", conn, hash)),
+        }
+    }
+}
+
+/// A peer asked for a piece. It's told only of ones that a release in a packs ntwk it syncs names
+fn asked(conn: &str, ntwks: &[String], hash: &str, hops: u32) {
+    if !rules_naming(hash.to_string()).iter().any(|n| ntwks.contains(n)) {
+        return send(conn, bytes(hash, &[]));
+    }
+    match read_piece(hash) {
+        Some(data) => send(conn, bytes(hash, &data)),
+        None if hops == 0 => send(conn, bytes(hash, &[])),
+        None => {
+            // no further than this node would ask for itself
+            STATE.with_mut(|st| st.seeking.want_for(conn, hash, hops.min(HOPS) - 1));
+            seek();
+        }
+    }
+}
+
+/// Whether a release's pieces, which are all here, make its hash
+fn whole(id: &str, hash: &str, pieces: &[String]) -> Result<bool, String> {
+    if let Some(known) = STATE.with(|st| st.whole.get(id).copied()) {
+        return Ok(known);
+    }
+    let is = hash_of(pieces)? == hash;
+    STATE.with_mut(|st| st.whole.insert(id.to_string(), is));
+    Ok(is)
+}
+
+fn hash_of(pieces: &[String]) -> Result<String, String> {
+    let mut h = Hash::default();
+    for p in pieces {
+        h.add(&read_piece(p).ok_or_else(|| format!("piece {} isn't kept here", p))?);
+    }
+    Ok(h.hex())
+}
+
+fn fetch_pack(ntwk: String, name: String) -> Result<Value, String> {
+    ready()?;
+    let found = match rules_find(ntwk, name.clone()) {
+        Value::Result { value: Ok(v), .. } => *v,
+        Value::Result { value: Err(e), .. } => return Err(text(Some(&e))),
+        other => return Err(format!("{:?}", other)),
+    };
+    if let Some(e) = STATE.with_mut(|st| st.trouble.take()) {
+        return Err(e);
+    }
+    let progress = |have: usize, of: usize, release: Option<&Value>| {
+        let release = Value::Option { inner_type: ValueType::Record("release".to_string()), value: release.map(|r| Box::new(r.clone())) };
+        Value::Record { type_name: "fetched".to_string(), fields: vec![("have".to_string(), Value::U32(have as u32)), ("pieces".to_string(), Value::U32(of as u32)), ("release".to_string(), release)] }
+    };
+    let mut why = String::new();
+    // any one will do: they're of the same bytes, unless one's publisher said pieces that aren't
+    for r in items(Some(&found)) {
+        let pieces: Vec<String> = items(field(r, "pieces")).iter().map(|p| text(Some(p))).collect();
+        let lacks: Vec<&String> = pieces.iter().filter(|p| !has_piece(p)).collect();
+        if lacks.is_empty() {
+            if whole(&text(field(r, "id")), &text(field(r, "hash")), &pieces)? {
+                return Ok(progress(pieces.len(), pieces.len(), Some(r)));
+            }
+            why = format!("the pieces that release {} names don't make its hash: its publisher got them wrong", text(field(r, "id")));
+            continue;
+        }
+        // how many it's known by now that no one has
+        let nowhere = || STATE.with_mut(|st| lacks.iter().filter(|p| st.seeking.nowhere(p)).count());
+        if nowhere() == 0 {
+            STATE.with_mut(|st| lacks.iter().for_each(|p| st.seeking.want(p, HOPS)));
+            seek();
+            if nowhere() == 0 {
+                return Ok(progress(pieces.len() - lacks.len(), pieces.len(), None));
+            }
+        }
+        why = format!("no node that's up has all of {}: {} of its {} pieces are here", name, pieces.len() - lacks.len(), pieces.len());
+    }
+    Err(why)
+}
+
+// ── ntwk:packs/core ─────────────────────────────────────────────────────────
+
+#[export(name = "theater:simple/actor.init")]
+fn init(_config: Value) -> Value {
+    unit(Ok(()))
+}
+
+#[export(name = "ntwk:packs/core.me")]
+fn me() -> Value {
+    string(ready().map(|_| rules_me()))
+}
+
+#[export(name = "ntwk:packs/core.key")]
+fn key(name: String) -> Value {
+    string(ready().and_then(|_| rules_key(name)))
+}
+
+fn listed_err(e: String, t: &str) -> Value {
+    answer(Err(e), ValueType::List(Box::new(ValueType::Record(t.to_string()))))
+}
+
+#[export(name = "ntwk:packs/core.ntwks")]
+fn ntwks() -> Value {
+    match ready() {
+        Ok(()) => listed(rules_ntwks(), "packs"),
+        Err(e) => listed_err(e, "packs"),
+    }
+}
+
+#[export(name = "ntwk:packs/core.releases")]
+fn releases(ntwk: String) -> Value {
+    match ready() {
+        Ok(()) => rules_releases(ntwk),
+        Err(e) => listed_err(e, "release"),
+    }
+}
+
+#[export(name = "ntwk:packs/core.fetch")]
+fn fetch(ntwk: String, name: String) -> Value {
+    answer(fetch_pack(ntwk, name), ValueType::Record("fetched".to_string()))
+}
+
+#[export(name = "ntwk:packs/core.piece")]
+fn piece(hash: String) -> Value {
+    let r = ready().and_then(|_| {
+        let data = Some(&hash).filter(|h| is_hash(h)).and_then(|h| read_piece(h)).ok_or_else(|| format!("no piece {} is kept here", hash))?;
+        Ok(Value::List { elem_type: ValueType::U8, items: data.into_iter().map(Value::U8).collect() })
+    });
+    answer(r, ValueType::List(Box::new(ValueType::U8)))
+}
+
+#[export(name = "ntwk:packs/core.keep")]
+fn keep(data: Vec<u8>) -> Value {
+    string(ready().and_then(|_| {
+        if data.is_empty() || data.len() > PIECE {
+            return Err(format!("a piece is 1 to {} bytes, not {}", PIECE, data.len()));
+        }
+        let hash = sha256(&data);
+        if !has_piece(&hash) {
+            write_piece(&hash, data)?;
+        }
+        Ok(hash)
+    }))
+}
+
+#[export(name = "ntwk:packs/core.release")]
+fn release(ntwk: String, pack: String, version: String, kind: String, pieces: Vec<String>, manifest: String, key_name: String) -> Value {
+    string(ready().and_then(|_| {
+        if let Some(bad) = pieces.iter().find(|p| !is_hash(p)) {
+            return Err(format!("a piece goes by its hash, 64 hex, not {}", bad));
+        }
+        rules_release(ntwk, pack, version, kind, hash_of(&pieces)?, pieces, manifest, key_name)
+    }))
+}
+
+#[export(name = "ntwk:packs/core.start")]
+fn start(name: String, key_name: String) -> Value {
+    string(ready().and_then(|_| rules_start(name, key_name)))
+}
+
+#[export(name = "ntwk:packs/core.publisher")]
+fn publisher(ntwk: String, pack: String, key: String, key_name: String) -> Value {
+    string(ready().and_then(|_| rules_publisher(ntwk, pack, key, key_name)))
+}
+
+#[export(name = "ntwk:packs/core.remove")]
+fn remove(ntwk: String, pack: String, key: String, key_name: String) -> Value {
+    string(ready().and_then(|_| rules_remove(ntwk, pack, key, key_name)))
+}
+
+#[export(name = "ntwk:packs/core.follow")]
+fn follow(ntwk: String) -> Value {
+    let r = ready().and_then(|_| rules_follow(ntwk));
+    if r.is_ok() {
+        // offer it to whoever's connected, and reach any peer that isn't yet
+        act(sync_refresh());
+        connect_all();
+    }
+    unit(r)
+}
+
+/// Whether a peer holds an event of a packs ntwk (one with this key, or any if it's ""). The protocol
+/// has no word for it, but it can be asked: a peer told of a range that differs from its own answers
+/// with the ids it has there. So each is told that under the event's whole id there's nothing. One
+/// that hasn't got it agrees, and says nothing; one that has it says so, for the rules to note. Ask
+/// again until it's true
+#[export(name = "ntwk:packs/core.reached")]
+fn reached(ntwk: String, id: String, key: String) -> Value {
+    let r = ready().map(|_| {
+        if rules_held(id.clone()) {
+            return true;
+        }
+        let ask = format!("range {} {} {} 0", ntwk, id, "0".repeat(64));
+        for p in items(Some(&sync_peers())) {
+            let theirs = match field(p, "key") {
+                Some(Value::Option { value: Some(k), .. }) => text(Some(k)),
+                _ => continue,
+            };
+            let active = items(field(p, "scopes")).iter().any(|sc| text(Some(sc)) == ntwk);
+            if active && (key.is_empty() || key == theirs) {
+                let _ = tcp_send(text(field(p, "conn")), format!("{}\n{}", ask.len(), ask).into_bytes());
+            }
+        }
+        false
+    });
+    answer(r.map(Value::Bool), ValueType::Bool)
+}
+
+// ── ntwk:packs/peers ─────────────────────────────────────────────────────────
+
+#[export(name = "ntwk:packs/peers.setup")]
+fn setup(node: String, listen: String) -> Value {
+    string((|| {
+        STATE.set(State { peers: Vec::new(), frames: BTreeMap::new(), seeking: Seeking::default(), kept: BTreeSet::new(), whole: BTreeMap::new(), trouble: None });
+        register()?;
+        let me = rules_setup(node, self_id())?;
+        tcp_listen(listen.clone()).map_err(|e| format!("listening on {}: {}", listen, e))?;
+        log(format!("packs-core: {} syncing on {}", &me[..8], listen));
+        Ok(me)
+    })())
+}
+
+#[export(name = "ntwk:packs/peers.add-peer")]
+fn add_peer(address: String) -> Value {
+    let new = ready().is_ok()
+        && STATE.with_mut(|st| {
+            if st.peers.iter().any(|p| p.address == address) {
+                return false;
+            }
+            st.peers.push(Peer { address, conn: None });
+            true
+        });
+    if new {
+        connect_all();
+    }
+    unit(Ok(()))
+}
+
+#[export(name = "ntwk:packs/peers.tick")]
+fn tick() -> Value {
+    if ready().is_ok() {
+        connect_all();
+        STATE.with_mut(|st| st.seeking.tick());
+        seek();
+    }
+    unit(Ok(()))
+}
+
+#[export(name = "ntwk:packs/peers.connected")]
+fn connected() -> Value {
+    let peers = match ready() {
+        Ok(()) => sync_peers(),
+        Err(e) => return listed_err(e, "connected"),
+    };
+    let all = items(Some(&peers))
+        .iter()
+        .map(|p| Value::Record {
+            type_name: "connected".to_string(),
+            fields: vec![
+                (
+                    "key".to_string(),
+                    Value::String(match field(p, "key") {
+                        Some(Value::Option { value: Some(k), .. }) => text(Some(k)),
+                        _ => String::new(),
+                    }),
+                ),
+                ("ntwks".to_string(), Value::List { elem_type: ValueType::String, items: items(field(p, "scopes")).to_vec() }),
+            ],
+        })
+        .collect();
+    listed(Value::List { elem_type: ValueType::Record("connected".to_string()), items: all }, "connected")
+}
+
+#[export(name = "ntwk:packs/peers.status")]
+fn status() -> Value {
+    string(ready().map(|_| {
+        let mut out = format!("key {}\n", rules_me());
+        for p in items(Some(&rules_ntwks())) {
+            let events = if let Some(Value::U32(n)) = field(p, "events") { *n } else { 0 };
+            let here = matches!(field(p, "here"), Some(Value::Bool(true)));
+            out.push_str(&format!("packs {} {} ({} events{})\n", &text(field(p, "id"))[..16], text(field(p, "name")), events, if here { "" } else { ", not here yet" }));
+        }
+        for p in items(Some(&sync_peers())) {
+            let who = match field(p, "key") {
+                Some(Value::Option { value: Some(k), .. }) => text(Some(k))[..8].to_string(),
+                _ => "connecting".to_string(),
+            };
+            let dir = if matches!(field(p, "initiator"), Some(Value::Bool(true))) { "to" } else { "from" };
+            out.push_str(&format!("peer {} {} syncing {} packs ntwks\n", dir, who, items(field(p, "scopes")).len()));
+        }
+        out
+    }))
+}
+
+// ── Theater's callbacks ─────────────────────────────────────────────────────
+
+#[export(name = "theater:simple/tcp-client.handle-connection")]
+fn handle_connection(conn: String) -> Value {
+    if let Err(e) = tcp_activate(conn.clone()) {
+        return unit(Err(e));
+    }
+    STATE.with_mut(|st| st.frames.insert(conn.clone(), Frames::default()));
+    act(sync_open(conn.clone(), false));
+    unit(tcp_set_active(conn, "active".to_string()))
+}
+
+#[export(name = "theater:simple/tcp-client.handle-connection-transfer")]
+fn handle_connection_transfer(conn: String) -> Value {
+    let _ = tcp_close(conn);
+    unit(Ok(()))
+}
+
+#[export(name = "theater:simple/tcp-client.on-data")]
+fn on_data(conn: String, data: Vec<u8>) -> Value {
+    let frames = STATE.with_mut(|st| st.frames.get_mut(&conn).map(|f| f.take(&data)).unwrap_or_default());
+    for f in frames {
+        // whose it is, as of this frame: the last may have proved it. The protocol refuses all but the
+        // handshake of one that hasn't
+        let ntwks = if matches!(f, Frame::Other(_)) { None } else { proved().remove(&conn) };
+        match (f, ntwks) {
+            (Frame::Ask { hash, hops }, Some(ntwks)) => asked(&conn, &ntwks, &hash, hops),
+            (Frame::Bytes { hash, data }, Some(_)) => {
+                let todo = STATE.with_mut(|st| st.seeking.answered(&conn, &hash, data));
+                do_all(todo);
+                seek();
+            }
+            (Frame::Ask { hash, hops }, None) => act(sync_receive(conn.clone(), ask(&hash, hops))),
+            (Frame::Bytes { hash, data }, None) => act(sync_receive(conn.clone(), bytes(&hash, &data))),
+            (Frame::Other(raw), _) => act(sync_receive(conn.clone(), raw)),
+        }
+    }
+    unit(Ok(()))
+}
+
+#[export(name = "theater:simple/tcp-client.on-close")]
+fn on_close(conn: String, _reason: String) -> Value {
+    sync_closed(conn.clone());
+    forget(&conn);
+    seek();
+    unit(Ok(()))
+}
+
+
+/// The node's watch: the rules place what arrived, then it's synced
+#[export(name = "theater:simple/message-server-client.handle-send")]
+fn handle_send(message: Vec<u8>) -> Value {
+    if ready().is_err() {
+        return unit(Ok(()));
+    }
+    let noted = rules_noted(message);
+    if matches!(field(&noted, "policy"), Some(Value::Bool(true))) {
+        act(sync_refresh());
+    }
+    if let Some(events) = field(&noted, "events") {
+        if !items(Some(events)).is_empty() {
+            act(sync_stored(events.clone()));
+        }
+    }
+    unit(Ok(()))
+}
+
+#[export(name = "theater:simple/message-server-client.handle-request")]
+fn handle_request(_id: String, _message: Vec<u8>) -> Value {
+    answer(Ok(Value::Option { inner_type: ValueType::List(Box::new(ValueType::U8)), value: None }), ValueType::Option(Box::new(ValueType::List(Box::new(ValueType::U8)))))
+}
+
+#[export(name = "theater:simple/message-server-client.handle-channel-open")]
+fn handle_channel_open(_id: String, _message: Vec<u8>) -> Value {
+    let refuse = Value::Record {
+        type_name: "channel-accept".to_string(),
+        fields: vec![
+            ("accepted".to_string(), Value::Bool(false)),
+            ("message".to_string(), Value::Option { inner_type: ValueType::List(Box::new(ValueType::U8)), value: None }),
+        ],
+    };
+    answer(Ok(refuse), ValueType::Record("channel-accept".to_string()))
+}
+
+#[export(name = "theater:simple/message-server-client.handle-channel-message")]
+fn handle_channel_message(_id: String, _message: Vec<u8>) -> Value {
+    unit(Ok(()))
+}
+
+#[export(name = "theater:simple/message-server-client.handle-channel-close")]
+fn handle_channel_close(_id: String) -> Value {
+    unit(Ok(()))
+}
