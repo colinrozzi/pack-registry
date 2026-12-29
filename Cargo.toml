@@ -37,5 +37,7 @@ ntwk-syncer = { git = "https://github.com/colinrozzi/ntwk", branch = "main" }
 # a peer that lies, and the stores the tests write and read
 ntwk-sync = { git = "https://github.com/colinrozzi/ntwk", branch = "main" }
 ntwk-event = { git = "https://github.com/colinrozzi/ntwk", branch = "main" }
+ntwk-accepting = { git = "https://github.com/colinrozzi/ntwk", branch = "main" }
+ntwk-quorum = { git = "https://github.com/colinrozzi/ntwk", branch = "main" }
 ed25519-dalek = "2"
 tempfile = "3"

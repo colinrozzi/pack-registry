@@ -18,6 +18,8 @@ struct Someone<'a> {
     world: &'a World,
     keys: &'static str,
     machine: &'static str,
+    /// the folder of a home there, besides which there can be others
+    home: &'static str,
 }
 
 /// A process that's stopped however the test ends
@@ -46,7 +48,7 @@ impl World {
     }
 
     fn on(&self, machine: &'static str) -> Someone<'_> {
-        Someone { world: self, keys: "me", machine }
+        Someone { world: self, keys: "me", machine, home: "packs" }
     }
 }
 
@@ -56,7 +58,7 @@ impl Someone<'_> {
     }
 
     fn env(&self, mut c: Command) -> Command {
-        c.env("PACK_REGISTRY_HOME", self.at("packs")).env("NTWK_KEYS", self.world.at("keys").join(self.keys)).env("NTWK_PEERS", self.at("peers")).env("KEEPER_HOME", self.at("keeper"));
+        c.env("PACK_REGISTRY_HOME", self.at(self.home)).env("NTWK_KEYS", self.world.at("keys").join(self.keys)).env("NTWK_PEERS", self.at("peers")).env("KEEPER_HOME", self.at("keeper"));
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         c
     }
@@ -69,10 +71,12 @@ impl Someone<'_> {
 
     /// Run what stays up, until it's listed among the packs nodes
     async fn up(&self, mut c: Command) -> Kill {
+        // a tunnel is a file there too, but isn't named by an address
+        let listed = || std::fs::read_dir(self.at("peers/packs")).map_or(0, |d| d.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("127.")).count());
+        let before = listed();
         let k = Kill(c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         for _ in 0..600 {
-            // a tunnel is a file there too, but isn't named by an address
-            if std::fs::read_dir(self.at("peers/packs")).is_ok_and(|d| d.flatten().any(|f| f.file_name().to_string_lossy().starts_with("127."))) {
+            if listed() > before {
                 return k;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -219,4 +223,70 @@ async fn a_creator_lets_a_runner_release_a_pack_and_no_longer() {
     let before = me.json(&["ls"]).await;
     me.ok(&["remove", "list", &runner]).await;
     assert_eq!(me.json(&["ls"]).await, before);
+}
+
+/// Three nodes under homes of their own on one machine, the members of a packs ntwk, 2 of 3: a tag is moved, and got
+/// by, with one of them down too. With two down it isn't final, and the name means what it did
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pack_is_got_by_its_tag_once_two_of_three_nodes_took_it() {
+    let w = World::new();
+    let me = w.on("mac");
+    let none = me.cmd(&["me", "--node"]).await;
+    assert!(none.status.code() == Some(1) && err(&none).contains("no node has stayed up in this home yet"), "{none:?}");
+    let nodes = ["one", "two", "three"].map(|home| Someone { home, ..me });
+    let (mut up, mut new) = (Vec::new(), vec!["new".to_string(), "ours".to_string()]);
+    for n in &nodes {
+        up.push(n.keep().await);
+        new.extend(["--member".to_string(), n.ok(&["me", "--node"]).await]);
+    }
+    let packs = me.json(&new.iter().map(|x| x.as_str()).collect::<Vec<_>>()).await;
+    assert_eq!((packs["quorum"].as_u64(), packs["members"].as_array().unwrap().len()), (Some(2), 3));
+
+    let publish = |version: &'static str, data: Vec<u8>| {
+        let file = w.file(&format!("{version}.wasm"), &data);
+        async move { me.ok(&["publish", &file, "--name", "counter", "--version", version]).await }
+    };
+    let got = || async {
+        let to = w.at("got.wasm");
+        me.ok(&["get", "pack:counter:latest", "-o", to.to_str().unwrap()]).await;
+        std::fs::read(&to).unwrap()
+    };
+    let second: Vec<u8> = wasm().into_iter().chain([1]).collect();
+    publish("1", wasm()).await;
+    let untagged = me.cmd(&["get", "pack:counter:latest"]).await;
+    assert!(err(&untagged).contains("no tag here is pack:counter:latest"), "{untagged:?}");
+    let t = me.json(&["tag", "counter", "latest", "1"]).await;
+    assert_eq!((text(&t["version"]), &t["final"]), ("1", &Value::Bool(true)));
+    assert!(got().await == wasm());
+
+    publish("2", second.clone()).await;
+    assert!(got().await == wasm(), "releasing moves no tag");
+    up.pop();
+    me.ok(&["tag", "counter", "latest", "2"]).await;
+    assert!(got().await == second);
+    // so already: nothing is written
+    let before = me.json(&["ls"]).await;
+    me.ok(&["tag", "counter", "latest", "2"]).await;
+    assert_eq!(me.json(&["ls"]).await, before);
+    let ls = me.ok(&["ls"]).await;
+    assert!(ls.contains("pack:counter:latest  is 2  final") && ls.contains("tags are final at 2 of 3 members"), "{ls}");
+
+    up.pop();
+    let o = tokio::task::spawn_blocking({
+        let mut c = me.command(&["tag", "counter", "latest", "1", "--timeout", "20"]);
+        move || c.output().unwrap()
+    });
+    let o = o.await.unwrap();
+    assert!(o.status.code() == Some(124) && err(&o).contains("isn't final: 2 of the 3 members"), "{o:?}");
+    let ls = me.ok(&["ls"]).await;
+    assert!(ls.contains("pack:counter:latest  is 2  final") && ls.contains("pack:counter:latest  is 1  not final"), "{ls}");
+    assert!(got().await == second);
+    // and once another is back, it is
+    up.push(nodes[1].keep().await);
+    for _ in 0..50 {
+        if got().await == wasm() {
+            return;
+        }
+    }
+    panic!("never final: {}", me.ok(&["ls"]).await);
 }

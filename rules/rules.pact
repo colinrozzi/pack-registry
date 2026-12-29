@@ -1,19 +1,24 @@
 // A packs ntwk's rules: what its events say, which of them count, what a pack's name means, and who it
 // syncs with. A package: the packs core links it with ntwk-sync (to which it gives ntwk:sync/app),
-// ntwk-causal (which hands it events after their parents) and ntwk-client (its node).
+// ntwk-causal (which hands it events after their parents), ntwk-client (its node), and ntwk-accepting and
+// ntwk-quorum (which write what this node accepts, and what's final).
 //
 // A packs ntwk's genesis says what it is, and its creator says who may release each pack. These rules are
 // a state machine over it: they take the ntwk any signed event can arrive in, and accept the ones that
 // count. The bodies (a <key> is `ed25519:` and 64 hex, a <hash> `sha256:` and 64 hex):
 //
-//   kind packs\nname <name>\nnonce <n>\n         the genesis
+//   kind packs\nname <name>\nnonce <n>\n         the genesis. It may name member nodes, for its tags:
+//     [quorum <k>\nmember <key>\n...]
 //   kind publisher\npack <pack>\nkey <key>\n     the creator: this key may release this pack
 //   kind remove\npack <pack>\nkey <key>\n        the creator: it no longer may
 //   kind release\npack <pack>\nversion <version>\ntype <module|actor>\nhash <hash>\n
 //     piece <hash>\n...\n[\n<manifest>]          the creator, or a publisher of that pack
+//   kind tag\npack <pack>\ntag <tag>\nrelease <hash>\n
+//                                               the same: this tag means this release (its event's id)
 //
-// - A pack's name and a version are 1 to 64 of the letters, the digits and `._-+`, so a pack is named by
-//   `pack:<name>@<version>`. A version is a name too: nothing compares two.
+// - A pack's name, a version and a tag are 1 to 64 of the letters, the digits and `._-+`, so a pack is named by
+//   `pack:<name>@<version>` or `pack:<name>:<tag>`. A version is a name too: nothing compares two. A pack named
+//   sha256 has no tags, as `pack:sha256:...` is a hash.
 // - `hash` is that of all its bytes, and each `piece` that of the next 64 KiB of them (bytes/). An event is
 //   at most 1 MiB, which has room for the pieces of a pack of 800 MB.
 // - After the blank line, for an actor, is its Theater manifest without its name, version and package.
@@ -28,10 +33,22 @@
 //   Two made without seeing each other both do. If they're of different things, the version is an error,
 //   which lists them.
 //
+// - A tag counts if its author had seen the release it names, and that's of the same pack; in a packs ntwk whose
+//   genesis names members.
+//
+// Two tags of one name can't both be what it means, so of those that count a node accepts one only if it descends
+// from the one it accepts now for that name, or it has none (ntwk's docs/proposals/QUORUM.md). Which of two rivals
+// that is follows from what came first, so it's this node's word: its output has it, and that's read before
+// this node chooses again. A tag is final once the quorum of the members has accepted it, and a name means
+// its last final one. Only the outputs differ in this: a rival counts, on every node, so what's written next
+// follows all of them, and a tag that does settles it.
+//
 // What's accepted is a graph as well, the input's without the rest: an accepted event follows its parents,
 // or, for one that doesn't count, that one's nearest ancestors that do. The order is this graph's, by depth,
 // then id. A new event's parents are this graph's heads, so it descends from all its author has seen that
-// counts. It's written, too, as a ntwk of this node's own (ntwk's docs/ACCEPTING.md), and that isn't synced.
+// counts. It's written, too, as a ntwk of this node's own (ntwk's accepting/README.md). The members' sync wherever
+// the packs ntwk does, each as a scope of its own, once its genesis is here; no other node's does. What's final is
+// written as well, the consensus ntwk, by every node for itself.
 //
 // Events are signed with my key, ntwk-me, or with another of mine, and each is judged as any key's is. All
 // of it syncs as mine.
@@ -55,8 +72,13 @@ record packs {
     author: string,
     // who may release what, besides its author
     publishers: list<publisher>,
+    // the member nodes its genesis names, by their keys, and how many of them make a tag final. 0: none
+    quorum: u32,
+    members: list<string>,
     // the events that count so far
     events: u32,
+    // and what's here of its members' accepting ntwks
+    accepts: u32,
     // false while it's being followed and its genesis hasn't arrived
     here: bool,
 }
@@ -76,6 +98,22 @@ record release {
     manifest: string,
     // this version was released as something else too: it can't be loaded by its name
     clashes: bool,
+}
+
+// a tag of a pack that counts, and that stands: what the tag means now, or one that isn't final and that none
+// of its others follows
+record tag {
+    id: string,
+    ntwk: string,
+    author: string,
+    pack: string,
+    tag: string,
+    // the release it names, by its event, and that one's version and hash
+    release: string,
+    version: string,
+    hash: string,
+    // enough members have accepted it: that can't be undone, but a tag that follows it can take its place
+    final: bool,
 }
 
 // ntwk-sync's (../ntwk/sync/package/sync.pact)
@@ -125,6 +163,11 @@ record node-key {
 record accepted {
     event: string,
     follows: list<string>,
+}
+
+record quorum {
+    threshold: u32,
+    members: list<string>,
 }
 
 // ntwk-causal's (../ntwk/causal/package/causal.pact), whose `event` this is
@@ -179,9 +222,18 @@ imports {
         node-key: func() -> result<node-key, string>,
         vouch: func(person: string) -> result<list<u8>, string>,
     }
-    ntwk:client/accepting {
+    // ntwk-accepting's (../ntwk/accepting/package/accepting.pact)
+    ntwk:accepting/output {
         accept: func(input: string, rules: string, events: list<accepted>) -> result<string, string>,
-        output: func(input: string, rules: string) -> result<string, string>,
+        id: func(input: string, rules: string) -> result<string, string>,
+        accepted: func(input: string, rules: string) -> result<list<string>, string>,
+    }
+    // ntwk-quorum's (../ntwk/quorum/package/quorum.pact)
+    ntwk:quorum/rule {
+        named: func(body: list<u8>) -> result<option<quorum>, string>,
+        outputs: func(input: string, rules: string) -> result<list<string>, string>,
+        final: func(input: string, rules: string) -> result<list<string>, string>,
+        write: func(input: string, rules: string) -> result<string, string>,
     }
     // ntwk-causal's (../ntwk/causal/package/causal.pact)
     ntwk:causal/delivery {
@@ -206,18 +258,22 @@ exports {
     ntwk:packs/rules.ntwks: func() -> list<packs>,
     // a packs ntwk's releases, by pack and then in order
     ntwk:packs/rules.releases: func(ntwk: string) -> result<list<release>, string>,
-    // what `pack:<name>@<version>` or `pack:sha256:<hex>` names, in a packs ntwk ("": the one there is, or for
+    // its tags that stand, by pack and tag: first the final one, if there is one
+    ntwk:packs/rules.tags: func(ntwk: string) -> result<list<tag>, string>,
+    // what `pack:<name>@<version>`, `pack:<name>:<tag>` (the last that's final) or `pack:sha256:<hex>` names, in a packs ntwk ("": the one there is, or for
     // a hash any). There can be more than one release of it: they're of the same bytes, and by a version
     // the same manifest too. None, or ones that aren't the same, is an error
     ntwk:packs/rules.find: func(ntwk: string, name: string) -> result<list<release>, string>,
     // the packs ntwks with a release that names this piece
     ntwk:packs/rules.naming: func(piece: string) -> list<string>,
     // Each of these writes an event, signed with one of my keys, by its name ("": ntwk-me), and
-    // answers its id. Start a packs ntwk: that's its id
-    ntwk:packs/rules.start: func(name: string, key-name: string) -> result<string, string>,
+    // answers its id. Start a packs ntwk: that's its id. With members (nodes' keys, bare), its tags are final once
+    // `quorum` of them accept (0: the least that's more than half)
+    ntwk:packs/rules.start: func(name: string, members: list<string>, quorum: u32, key-name: string) -> result<string, string>,
     ntwk:packs/rules.publisher: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
     ntwk:packs/rules.remove: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
     ntwk:packs/rules.release: func(ntwk: string, pack: string, version: string, kind: string, hash: string, pieces: list<string>, manifest: string, key-name: string) -> result<string, string>,
+    ntwk:packs/rules.tag: func(ntwk: string, pack: string, tag: string, version: string, key-name: string) -> result<string, string>,
     // sync a packs ntwk from whoever has it
     ntwk:packs/rules.follow: func(ntwk: string) -> result<_, string>,
     // whether a peer has shown it holds this event: asks for it to be noted when one does

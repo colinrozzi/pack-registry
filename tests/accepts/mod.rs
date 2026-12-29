@@ -1,10 +1,15 @@
-//! What a node's accepting ntwks say (ntwk's docs/ACCEPTING.md), read from its store as any reader could:
+//! What a node's accepting ntwks say (ntwk's accepting/README.md), read from its store as any reader could:
 //! with no word from the app.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use ntwk_event::{accepted, accepting_of, id_of, parse, vouched};
+use ntwk_accepting::{accepted, accepting_of};
+use ntwk_event::{id_of, parse, vouched};
+use ntwk_quorum::{quorum_rules, settled};
+
+/// The rules, as their output names them
+pub const RULES: &str = "packs 2";
 
 /// A packs ntwk's accepting ntwk
 #[derive(Debug, Clone, PartialEq)]
@@ -23,14 +28,28 @@ pub fn stored(home: &Path) -> Vec<String> {
     std::fs::read_to_string(home.join("node/log")).unwrap_or_default().lines().map(|l| l.split(' ').next().unwrap().to_string()).collect()
 }
 
-/// A packs ntwk's accepting ntwks in this home's store. There's one: a node has none of another's
+/// The consensus accepts this home's node wrote of a packs ntwk: each event, and its accept's parents
+pub fn consensus(home: &Path, packs: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let files: Vec<Vec<u8>> = stored(home).iter().map(|id| std::fs::read(home.join("node/events").join(id)).unwrap()).collect();
+    let events: Vec<_> = files.iter().map(|f| parse(&f[64..]).unwrap()).collect();
+    let of: Vec<_> = events.iter().filter(|e| accepting_of(e) == Some((packs.to_string(), quorum_rules(RULES)))).map(|e| e.id.clone()).collect();
+    assert!(of.len() <= 1, "one consensus ntwk of {packs}");
+    let mut by_event = BTreeMap::new();
+    for e in events.iter().filter(|e| e.ntwk.is_some() && e.ntwk.as_ref() == of.first()) {
+        assert!(by_event.insert(settled(e).expect("a consensus accept"), e.parents.iter().cloned().collect()).is_none(), "final once");
+    }
+    by_event
+}
+
+/// What this home's node accepts of a packs ntwk
 pub fn accepts(home: &Path, packs: &str) -> Accepts {
     let files: Vec<Vec<u8>> = stored(home).iter().map(|id| std::fs::read(home.join("node/events").join(id)).unwrap()).collect();
     let events: Vec<_> = files.iter().map(|f| parse(&f[64..]).unwrap()).collect();
-    let of: Vec<_> = events.iter().filter(|e| accepting_of(e).is_some_and(|(input, _)| input == packs)).collect();
+    // whose node it is, is said: a store has no other node's vouch
+    let mine: BTreeSet<String> = events.iter().filter_map(vouched).collect();
+    let of: Vec<_> = events.iter().filter(|e| mine.contains(&e.author) && accepting_of(e) == Some((packs.to_string(), RULES.to_string()))).collect();
     assert_eq!(of.len(), 1, "one accepting ntwk of {packs}");
     let genesis = of[0];
-    assert!(events.iter().any(|e| vouched(e).as_ref() == Some(&genesis.author)), "whose node it is, is said");
 
     let mine: Vec<_> = events.iter().filter(|e| e.ntwk.as_ref() == Some(&genesis.id)).collect();
     let by_accept: BTreeMap<&str, String> = mine.iter().map(|e| (e.id.as_str(), accepted(e).expect("an accept"))).collect();

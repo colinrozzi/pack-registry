@@ -67,12 +67,14 @@ fn rules_key(name: String) -> Result<String, String>;
 fn rules_ntwks() -> Value;
 #[import(module = "ntwk:packs/rules", name = "releases")]
 fn rules_releases(ntwk: String) -> Value;
+#[import(module = "ntwk:packs/rules", name = "tags")]
+fn rules_tags(ntwk: String) -> Value;
 #[import(module = "ntwk:packs/rules", name = "find")]
 fn rules_find(ntwk: String, name: String) -> Value;
 #[import(module = "ntwk:packs/rules", name = "naming")]
 fn rules_naming(piece: String) -> Vec<String>;
 #[import(module = "ntwk:packs/rules", name = "start")]
-fn rules_start(name: String, key_name: String) -> Result<String, String>;
+fn rules_start(name: String, members: Vec<String>, quorum: u32, key_name: String) -> Result<String, String>;
 #[import(module = "ntwk:packs/rules", name = "publisher")]
 fn rules_publisher(ntwk: String, pack: String, key: String, key_name: String) -> Result<String, String>;
 #[import(module = "ntwk:packs/rules", name = "remove")]
@@ -80,6 +82,8 @@ fn rules_remove(ntwk: String, pack: String, key: String, key_name: String) -> Re
 #[import(module = "ntwk:packs/rules", name = "release")]
 #[allow(clippy::too_many_arguments)]
 fn rules_release(ntwk: String, pack: String, version: String, kind: String, hash: String, pieces: Vec<String>, manifest: String, key_name: String) -> Result<String, String>;
+#[import(module = "ntwk:packs/rules", name = "tag")]
+fn rules_tag(ntwk: String, pack: String, tag: String, version: String, key_name: String) -> Result<String, String>;
 #[import(module = "ntwk:packs/rules", name = "follow")]
 fn rules_follow(ntwk: String) -> Result<(), String>;
 #[import(module = "ntwk:packs/rules", name = "held")]
@@ -184,6 +188,15 @@ fn proved() -> BTreeMap<String, Vec<String>> {
         .filter(|p| matches!(field(p, "key"), Some(Value::Option { value: Some(_), .. })))
         .map(|p| (text(field(p, "conn")), items(field(p, "scopes")).iter().map(|x| text(Some(x))).collect()))
         .collect()
+}
+
+/// Of a peer's scopes, the packs ntwks: the others are their members' accepts
+fn packs_of(peer: &Value, known: &BTreeSet<String>) -> Vec<Value> {
+    items(field(peer, "scopes")).iter().filter(|x| known.contains(&text(Some(x)))).cloned().collect()
+}
+
+fn known() -> BTreeSet<String> {
+    items(Some(&rules_ntwks())).iter().map(|p| text(field(p, "id"))).collect()
 }
 
 // ── the protocol, on TCP ────────────────────────────────────────────────────
@@ -411,6 +424,14 @@ fn releases(ntwk: String) -> Value {
     }
 }
 
+#[export(name = "ntwk:packs/core.tags")]
+fn tags(ntwk: String) -> Value {
+    match ready() {
+        Ok(()) => rules_tags(ntwk),
+        Err(e) => listed_err(e, "tag"),
+    }
+}
+
 #[export(name = "ntwk:packs/core.fetch")]
 fn fetch(ntwk: String, name: String) -> Value {
     answer(fetch_pack(ntwk, name), ValueType::Record("fetched".to_string()))
@@ -450,8 +471,13 @@ fn release(ntwk: String, pack: String, version: String, kind: String, pieces: Ve
 }
 
 #[export(name = "ntwk:packs/core.start")]
-fn start(name: String, key_name: String) -> Value {
-    string(ready().and_then(|_| rules_start(name, key_name)))
+fn start(name: String, members: Vec<String>, quorum: u32, key_name: String) -> Value {
+    string(ready().and_then(|_| rules_start(name, members, quorum, key_name)))
+}
+
+#[export(name = "ntwk:packs/core.tag")]
+fn tag(ntwk: String, pack: String, tag: String, version: String, key_name: String) -> Value {
+    string(ready().and_then(|_| rules_tag(ntwk, pack, tag, version, key_name)))
 }
 
 #[export(name = "ntwk:packs/core.publisher")]
@@ -548,6 +574,7 @@ fn connected() -> Value {
         Ok(()) => sync_peers(),
         Err(e) => return listed_err(e, "connected"),
     };
+    let known = known();
     let all = items(Some(&peers))
         .iter()
         .map(|p| Value::Record {
@@ -560,7 +587,7 @@ fn connected() -> Value {
                         _ => String::new(),
                     }),
                 ),
-                ("ntwks".to_string(), Value::List { elem_type: ValueType::String, items: items(field(p, "scopes")).to_vec() }),
+                ("ntwks".to_string(), Value::List { elem_type: ValueType::String, items: packs_of(p, &known) }),
             ],
         })
         .collect();
@@ -576,13 +603,14 @@ fn status() -> Value {
             let here = matches!(field(p, "here"), Some(Value::Bool(true)));
             out.push_str(&format!("packs {} {} ({} events{})\n", &text(field(p, "id"))[..16], text(field(p, "name")), events, if here { "" } else { ", not here yet" }));
         }
+        let known = known();
         for p in items(Some(&sync_peers())) {
             let who = match field(p, "key") {
                 Some(Value::Option { value: Some(k), .. }) => text(Some(k))[..8].to_string(),
                 _ => "connecting".to_string(),
             };
             let dir = if matches!(field(p, "initiator"), Some(Value::Bool(true))) { "to" } else { "from" };
-            out.push_str(&format!("peer {} {} syncing {} packs ntwks\n", dir, who, items(field(p, "scopes")).len()));
+            out.push_str(&format!("peer {} {} syncing {} packs ntwks\n", dir, who, packs_of(p, &known).len()));
         }
         out
     }))

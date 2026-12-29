@@ -4,7 +4,7 @@
 //! It keeps every event this node holds, by packs ntwk. ntwk-causal hands it each once its parents have been,
 //! so it judges each once, by the accepted events it descends from (`Packs::deliver`). It learns of events
 //! from the node's watch only (the packs core passes each notification to `noted`), so an event this node
-//! writes counts when the node has stored it, like any other. What it accepts it has ntwk-client write, as a
+//! writes counts when the node has stored it, like any other. What it accepts it has ntwk-accepting write, as a
 //! ntwk of this node's own.
 //!
 //! Ids, keys and hashes are bare hex in here, as in all this exports. They're named with their algorithm
@@ -50,10 +50,20 @@ fn node_events(ids: Vec<String>) -> Value;
 fn node_watch(watcher: String, sms: Value, since: Value) -> Result<String, String>;
 #[import(module = "ntwk:client/identity", name = "vouch")]
 fn node_vouch(person: String) -> Result<Vec<u8>, String>;
-#[import(module = "ntwk:client/accepting", name = "accept")]
+#[import(module = "ntwk:accepting/output", name = "accept")]
 fn write_accepts(input: String, rules: String, events: Value) -> Result<String, String>;
-#[import(module = "ntwk:client/accepting", name = "output")]
+#[import(module = "ntwk:accepting/output", name = "id")]
 fn output(input: String, rules: String) -> Result<String, String>;
+#[import(module = "ntwk:quorum/rule", name = "named")]
+fn quorum_named(body: Vec<u8>) -> Value;
+#[import(module = "ntwk:quorum/rule", name = "outputs")]
+fn quorum_outputs(input: String, rules: String) -> Value;
+#[import(module = "ntwk:accepting/output", name = "accepted")]
+fn accepted_before(input: String, rules: String) -> Value;
+#[import(module = "ntwk:quorum/rule", name = "final")]
+fn quorum_final(input: String, rules: String) -> Value;
+#[import(module = "ntwk:quorum/rule", name = "write")]
+fn quorum_write(input: String, rules: String) -> Result<String, String>;
 #[import(module = "ntwk:client/events", name = "read")]
 fn read_event(text: Vec<u8>) -> Value;
 #[import(module = "ntwk:client/events", name = "notification")]
@@ -65,7 +75,7 @@ fn causal_take(ntwk: String, events: Value) -> Value;
 const KEY: &str = "ntwk-me";
 /// These rules, as their output names them. **What counts changed? Then so must this number:** the output of
 /// the old rules stays what it was, and the new ones write another
-const RULES: &str = "packs 1";
+const RULES: &str = "packs 2";
 /// The longest name or version, in bytes
 const MAX_NAME: usize = 64;
 /// What ids and hashes, and keys, are named with, outside of here
@@ -101,11 +111,21 @@ impl Past {
 
 /// What an event says, if it's one of these
 enum Says {
-    Packs { name: String },
+    /// and who has to agree on its tags, if it can have any
+    Packs { name: String, quorum: Option<Members> },
     /// this key may release this pack, or no longer
     May { pack: String, key: String, may: bool },
     Release(Release),
+    /// what this tag of a pack means from now on: a release, by its event
+    Tag { pack: String, tag: String, release: String },
     Nothing,
+}
+
+/// The nodes that have to agree, by their keys, and how many of them
+#[derive(Clone)]
+struct Members {
+    threshold: u32,
+    keys: Vec<String>,
 }
 
 #[derive(PartialEq)]
@@ -138,6 +158,10 @@ struct Ev {
     follows: BTreeSet<String>,
     /// once accepted: where it is in the order, and the accepted events up to it, itself among them
     accepted: Option<(u32, Past)>,
+    /// whether this node's output accepts it: if it counts, unless it's a tag, and this node took a rival
+    passed: bool,
+    /// as `follows`, but the ones that this node's output accepts: what its accept follows
+    after: BTreeSet<String>,
 }
 
 /// A packs ntwk, and what these rules accept of it
@@ -156,6 +180,18 @@ struct Packs {
     releases: BTreeMap<(String, String), Vec<usize>>,
     /// the pieces those name
     pieces: BTreeSet<String>,
+    /// by pack and tag: its tags that count
+    tags: BTreeMap<(String, String), Vec<usize>>,
+    /// by pack and tag: the ones this node accepted, now or before it started. Each descends from the one before
+    took: BTreeMap<(String, String), BTreeSet<String>>,
+    /// what this node accepted before it started is in `took`. Not known (yet): it accepts no tag
+    remembers: bool,
+    /// a tag came, and that couldn't be read: this node writes no more of this output until it's started again
+    abstains: bool,
+    /// its members' accepting ntwks, once its genesis is here and names them
+    outputs: Vec<String>,
+    /// the events that enough members accepted
+    finals: BTreeSet<String>,
     /// followed, or another node of mine has it: wanted before it's here
     wanted: bool,
 }
@@ -171,6 +207,12 @@ impl Packs {
             may: BTreeMap::new(),
             releases: BTreeMap::new(),
             pieces: BTreeSet::new(),
+            tags: BTreeMap::new(),
+            took: BTreeMap::new(),
+            remembers: false,
+            abstains: false,
+            outputs: Vec::new(),
+            finals: BTreeSet::new(),
             wanted: false,
         }
     }
@@ -178,7 +220,15 @@ impl Packs {
     /// Its genesis's author and name, once here, if it's a packs ntwk's
     fn genesis(&self) -> Option<(&str, &str)> {
         match self.events.get(&self.id) {
-            Some(Ev { author, says: Says::Packs { name }, accepted: Some(_), .. }) => Some((author, name)),
+            Some(Ev { author, says: Says::Packs { name, .. }, accepted: Some(_), .. }) => Some((author, name)),
+            _ => None,
+        }
+    }
+
+    /// Who has to agree on its tags, if its genesis is here and names them
+    fn members(&self) -> Option<&Members> {
+        match self.events.get(&self.id) {
+            Some(Ev { says: Says::Packs { quorum, .. }, accepted: Some(_), .. }) => quorum.as_ref(),
             _ => None,
         }
     }
@@ -221,6 +271,38 @@ impl Packs {
         self.releases.get(&(pack.to_string(), version.to_string())).into_iter().flatten().copied().find(|n| seen.has(*n))
     }
 
+    /// The release a tag names, if it's one of its pack's that someone had seen
+    fn tagged(&self, pack: &str, release: &str, seen: &Past) -> Option<usize> {
+        self.releases.iter().filter(|((p, _), _)| p == pack).flat_map(|(_, ns)| ns).copied().find(|n| self.accepted[*n] == release && seen.has(*n))
+    }
+
+    /// Whether this node accepts an event that counts, given what that follows. A tag has to descend from every
+    /// one this node accepted for that name: that's from the last, as they're a line. One it accepted before
+    /// it started may not have been delivered yet, and then nothing here descends from it
+    fn takes(&self, id: &str, says: &Says, seen: &Past) -> bool {
+        let Says::Tag { pack, tag, .. } = says else { return true };
+        let name = (pack.clone(), tag.clone());
+        let Some(took) = self.took.get(&name).filter(|_| self.remembers) else { return self.remembers };
+        let ns = self.tags.get(&name).map(|ns| ns.as_slice()).unwrap_or(&[]);
+        took.contains(id) || took.iter().all(|t| ns.iter().any(|n| self.accepted[*n] == *t && seen.has(*n)))
+    }
+
+    /// Of these, the ones none of the others follows
+    fn last(&self, ns: &[usize]) -> Vec<usize> {
+        let mut last: Vec<usize> = ns.iter().filter(|n| !ns.iter().any(|m| m != *n && self.nth(*m).2.has(**n))).copied().collect();
+        last.sort_by_key(|n| (self.nth(*n).1, &self.accepted[*n]));
+        last
+    }
+
+    /// What a tag means now: its last final one (there's one, unless a member accepted rivals); and the ones after
+    /// or beside that, which aren't final and that nothing follows
+    fn standing(&self, name: &(String, String)) -> (Vec<usize>, Vec<usize>) {
+        let ns = self.tags.get(name).map(|ns| ns.as_slice()).unwrap_or(&[]);
+        let is_final = |n: &usize| self.finals.contains(&self.accepted[*n]);
+        let finals: Vec<usize> = ns.iter().filter(|n| is_final(n)).copied().collect();
+        (self.last(&finals), self.last(ns).into_iter().filter(|n| !is_final(n)).collect())
+    }
+
     /// All that's accepted: what an event written now would have seen
     fn all(&self) -> Past {
         let mut all = Past::default();
@@ -238,6 +320,7 @@ impl Packs {
             Says::Packs { .. } => e.id == self.id,
             Says::May { .. } => self.genesis().is_some_and(|(creator, _)| creator == e.author),
             Says::Release(r) => self.here() && self.may(&r.pack, &e.author, seen) && self.released(&r.pack, &r.version, seen).is_none(),
+            Says::Tag { pack, release, .. } => self.members().is_some() && self.may(pack, &e.author, seen) && self.tagged(pack, release, seen).is_some(),
             Says::Nothing => false,
         }
     }
@@ -246,11 +329,16 @@ impl Packs {
     /// so once is enough
     fn deliver(&mut self, id: &str) {
         let Some(e) = self.events.get(id) else { return };
-        let mut follows = BTreeSet::new();
+        let (mut follows, mut after) = (BTreeSet::new(), BTreeSet::new());
         for p in e.parents.iter().filter_map(|p| self.events.get(p)) {
             match p.accepted {
                 Some(_) => follows.extend([p.id.clone()]),
                 None => follows.extend(p.follows.iter().cloned()),
+            }
+            if p.passed {
+                after.insert(p.id.clone());
+            } else {
+                after.extend(p.after.iter().cloned());
             }
         }
         let (mut depth, mut past) = (0, Past::default());
@@ -258,7 +346,9 @@ impl Packs {
             depth = depth.max(d + 1);
             past.add(p);
         }
-        let accepted = self.judge(e, &past).then(|| {
+        let counts = self.judge(e, &past);
+        let passed = counts && self.takes(id, &e.says, &past);
+        let accepted = counts.then(|| {
             let n = self.accepted.len();
             past.insert(n);
             match &e.says {
@@ -266,6 +356,13 @@ impl Packs {
                 Says::Release(r) => {
                     self.releases.entry((r.pack.clone(), r.version.clone())).or_default().push(n);
                     self.pieces.extend(r.pieces.iter().cloned());
+                }
+                Says::Tag { pack, tag, .. } => {
+                    let name = (pack.clone(), tag.clone());
+                    if passed {
+                        self.took.entry(name.clone()).or_default().insert(id.to_string());
+                    }
+                    self.tags.entry(name).or_default().push(n);
                 }
                 _ => {}
             }
@@ -279,6 +376,8 @@ impl Packs {
         let e = self.events.get_mut(id).unwrap();
         e.accepted = accepted;
         e.follows = follows;
+        e.passed = passed;
+        e.after = after;
     }
 
     /// The releases of a pack's version, in order, and whether they're of different things
@@ -300,6 +399,10 @@ struct State {
     /// each ntwk the node told of, and the one these rules write of it: what they'd accept, if it's one of
     /// packs
     outputs: BTreeMap<String, String>,
+    /// the consensus ntwks this node writes
+    consensus: BTreeSet<String>,
+    /// each accepting ntwk that's a member's of a packs ntwk here, and that one. They sync wherever it does
+    members: BTreeMap<String, String>,
     /// events of mine asked about, and whether a peer has shown it holds them
     asked: BTreeMap<String, bool>,
 }
@@ -407,7 +510,7 @@ fn set_up() -> Result<(), String> {
     }
 }
 
-/// Whether this can name a pack or a version: a name of one is `pack:<name>@<version>`
+/// Whether this can name a pack, a version or a tag: a name of one is `pack:<name>@<version>` or `pack:<name>:<tag>`
 fn is_name(x: &str) -> bool {
     !x.is_empty() && x.len() <= MAX_NAME && x.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
 }
@@ -428,6 +531,8 @@ fn read(e: &Value) -> Ev {
         parents: texts(field(e, "parents")).iter().map(|p| bare(ID, p).to_string()).collect(),
         follows: BTreeSet::new(),
         accepted: None,
+        passed: false,
+        after: BTreeSet::new(),
     }
 }
 
@@ -438,7 +543,10 @@ fn says(body: &str) -> Option<Says> {
     let hex = |algorithm: &str, x: &str| Some(bare(algorithm, x).to_string()).filter(|h| !h.is_empty());
     let name = |x: &str| is_name(x).then(|| x.to_string());
     Some(match get("kind") {
-        "packs" => Says::Packs { name: Some(get("name")).filter(|n| is_title(n))?.to_string() },
+        // one that names members who couldn't be a quorum isn't one
+        "packs" => Says::Packs { name: Some(get("name")).filter(|n| is_title(n))?.to_string(), quorum: quorum(body).ok()? },
+        // pack:sha256:... is a hash
+        "tag" => Says::Tag { pack: name(get("pack")).filter(|p| p != "sha256")?, tag: name(get("tag"))?, release: hex(ID, get("release"))? },
         kind @ ("publisher" | "remove") => Says::May { pack: name(get("pack"))?, key: hex(ED25519, get("key"))?, may: kind == "publisher" },
         "release" => {
             let pieces: Option<Vec<String>> = head.lines().filter_map(|l| l.strip_prefix("piece ")).map(|p| hex(ID, p)).collect();
@@ -447,6 +555,34 @@ fn says(body: &str) -> Option<Says> {
         }
         _ => return None,
     })
+}
+
+/// The members a genesis's body names, if any
+fn quorum(body: &str) -> Result<Option<Members>, String> {
+    let named = ok(quorum_named(body.as_bytes().to_vec()))?;
+    let Value::Option { value: Some(q), .. } = named else { return Ok(None) };
+    let threshold = if let Some(Value::U32(k)) = field(&q, "threshold") { *k } else { 0 };
+    Ok(Some(Members { threshold, keys: texts(field(&q, "members")).iter().map(|k| bare(ED25519, k).to_string()).collect() }))
+}
+
+fn tag_value(p: &Packs, n: usize) -> Value {
+    let e = p.nth(n).0;
+    let Says::Tag { pack, tag, release } = &e.says else { unreachable!("not a tag") };
+    let Some(Ev { says: Says::Release(r), .. }) = p.events.get(release) else { unreachable!("a tag of no release") };
+    rec(
+        "tag",
+        vec![
+            ("id", s(&e.id)),
+            ("ntwk", s(&p.id)),
+            ("author", s(&e.author)),
+            ("pack", s(pack)),
+            ("tag", s(tag)),
+            ("release", s(release)),
+            ("version", s(&r.version)),
+            ("hash", s(&r.hash)),
+            ("final", Value::Bool(p.finals.contains(&e.id))),
+        ],
+    )
 }
 
 fn release_value(p: &Packs, n: usize, clashes: bool) -> Value {
@@ -468,7 +604,7 @@ fn release_value(p: &Packs, n: usize, clashes: bool) -> Value {
     )
 }
 
-fn packs_value(p: &Packs) -> Value {
+fn packs_value(st: &State, p: &Packs) -> Value {
     let all = p.all();
     let (author, name) = p.genesis().unwrap_or_default();
     let publishers = p
@@ -477,6 +613,7 @@ fn packs_value(p: &Packs) -> Value {
         .filter(|(pack, key)| key != author && p.may(pack, key, &all))
         .map(|(pack, key)| rec("publisher", vec![("pack", s(pack)), ("key", s(key))]))
         .collect();
+    let accepts: usize = p.outputs.iter().filter_map(|o| st.ntwks.get(o)).map(|o| o.ids.len()).sum();
     rec(
         "packs",
         vec![
@@ -484,7 +621,10 @@ fn packs_value(p: &Packs) -> Value {
             ("name", s(name)),
             ("author", s(author)),
             ("publishers", list("publisher", publishers)),
+            ("quorum", Value::U32(p.members().map_or(0, |m| m.threshold))),
+            ("members", strings(p.members().map_or(&[], |m| &m.keys))),
             ("events", Value::U32(p.accepted.len() as u32)),
+            ("accepts", Value::U32(accepts as u32)),
             ("here", Value::Bool(p.here())),
         ],
     )
@@ -560,7 +700,7 @@ fn setup(node: String, watcher: String) -> Value {
                 false
             }
         };
-        STATE.set(State { me: me.clone(), ntwks: BTreeMap::new(), produces, outputs: BTreeMap::new(), asked: BTreeMap::new() });
+        STATE.set(State { me: me.clone(), ntwks: BTreeMap::new(), produces, outputs: BTreeMap::new(), consensus: BTreeSet::new(), members: BTreeMap::new(), asked: BTreeMap::new() });
         // every event from the first, and the ones still to come
         let every = Value::Option { inner_type: ValueType::List(Box::new(ValueType::String)), value: None };
         let since = Value::Option { inner_type: ValueType::U64, value: Some(Box::new(Value::U64(0))) };
@@ -589,7 +729,7 @@ fn key(name: String) -> Value {
 
 #[export(name = "ntwk:packs/rules.ntwks")]
 fn ntwks() -> Value {
-    let items = if STATE.is_set() { STATE.with(|st| st.ntwks.values().filter(|p| p.here() || p.wanted).map(packs_value).collect()) } else { Vec::new() };
+    let items = if STATE.is_set() { STATE.with(|st| st.ntwks.values().filter(|p| (p.here() || p.wanted) && !st.members.contains_key(&p.id)).map(|p| packs_value(st, p)).collect()) } else { Vec::new() };
     list("packs", items)
 }
 
@@ -615,41 +755,74 @@ fn releases(ntwk: String) -> Value {
     answer(r, releases_type())
 }
 
-/// What a pack's name means: the bytes with this hash, or the release of this version
+#[export(name = "ntwk:packs/rules.tags")]
+fn tags(ntwk: String) -> Value {
+    let r = set_up().map(|_| {
+        STATE.with(|st| {
+            let Some(p) = st.ntwks.get(&ntwk) else { return list("tag", Vec::new()) };
+            let all = p.tags.keys().map(|name| p.standing(name)).flat_map(|(is, open)| is.into_iter().chain(open));
+            list("tag", all.map(|n| tag_value(p, n)).collect())
+        })
+    });
+    answer(r, ValueType::List(Box::new(ValueType::Record("tag".to_string()))))
+}
+
+/// What a pack's name means: the bytes with this hash, the release of this version, or the one this tag names
 enum Named<'a> {
     Hash(&'a str),
     Version(&'a str, &'a str),
+    Tag(&'a str, &'a str),
 }
 
 fn pack_name(name: &str) -> Option<Named<'_>> {
     let x = name.strip_prefix("pack:")?;
-    match x.split_once('@') {
-        Some((pack, version)) => (is_name(pack) && is_name(version)).then_some(Named::Version(pack, version)),
-        None => Some(bare(ID, x)).filter(|h| !h.is_empty()).map(Named::Hash),
+    if x.starts_with(ID) {
+        return Some(bare(ID, x)).filter(|h| !h.is_empty()).map(Named::Hash);
     }
+    let (pack, which) = x.split_once(['@', ':'])?;
+    let named = if x[pack.len()..].starts_with('@') { Named::Version(pack, which) } else { Named::Tag(pack, which) };
+    (is_name(pack) && is_name(which)).then_some(named)
 }
 
 #[export(name = "ntwk:packs/rules.find")]
 fn find(ntwk: String, name: String) -> Value {
     let r = (|| {
         set_up()?;
-        let what = pack_name(&name).ok_or_else(|| format!("a pack is pack:<name>@<version> or pack:sha256:<64 hex>, not {}", name))?;
+        let what = pack_name(&name).ok_or_else(|| format!("a pack is pack:<name>@<version>, pack:<name>:<tag> or pack:sha256:<64 hex>, not {}", name))?;
         STATE.with(|st| {
             let of: Vec<&Packs> = st.ntwks.values().filter(|p| p.here() && (ntwk.is_empty() || p.id == ntwk)).collect();
+            // the one it's in, as a name means nothing without
+            let one = || match of.as_slice() {
+                [p] => Ok(*p),
+                [] => Err("no packs ntwk is here".to_string()),
+                _ => Err(format!("{} could be in more than one packs ntwk: say which, of {}", name, of.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", "))),
+            };
             let found: Vec<Value> = match what {
                 Named::Hash(hash) => of.iter().flat_map(|p| p.releases.values().flatten().filter(|n| p.release(**n).hash == hash).map(|n| release_value(p, *n, false))).collect(),
                 Named::Version(pack, version) => {
-                    let p = match of.as_slice() {
-                        [p] => p,
-                        [] => return Err("no packs ntwk is here".to_string()),
-                        _ => return Err(format!("{} could be in more than one packs ntwk: say which, of {}", name, of.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", "))),
-                    };
+                    let p = one()?;
                     let (ns, clashes) = p.releases.get(&(pack.to_string(), version.to_string())).map(|ns| p.version(ns)).unwrap_or_default();
                     if clashes {
                         let each: Vec<String> = ns.iter().map(|n| (p.nth(*n).0, p.release(*n))).map(|(e, r)| format!("  pack:{}{} ({}) by {}, release {}", ID, r.hash, r.kind, e.author, e.id)).collect();
                         return Err(format!("{} was released as different things at once, so it's none of them. Name one by its hash:\n{}", name, each.join("\n")));
                     }
                     ns.iter().map(|n| release_value(p, *n, false)).collect()
+                }
+                Named::Tag(pack, tag) => {
+                    let p = one()?;
+                    let (is, open) = p.standing(&(pack.to_string(), tag.to_string()));
+                    let said = |ns: &[usize]| ns.iter().map(|n| p.nth(*n).0).map(|e| format!("  tag {} by {}", e.id, e.author)).collect::<Vec<_>>().join("\n");
+                    match (is.as_slice(), p.members()) {
+                        ([n], _) => {
+                            let Says::Tag { release, .. } = &p.nth(*n).0.says else { unreachable!("not a tag") };
+                            p.tagged(pack, release, p.nth(*n).2).map(|r| release_value(p, r, false)).into_iter().collect()
+                        }
+                        ([], Some(m)) if !open.is_empty() => {
+                            return Err(format!("{} isn't final: no tag of it has been accepted by {} of the {} members, that this node knows of. There's\n{}", name, m.threshold, m.keys.len(), said(&open)))
+                        }
+                        ([], _) => return Err(format!("no tag here is {}", name)),
+                        _ => return Err(format!("{} is final as more than one thing, so a member accepted rivals. A tag that follows them settles it:\n{}", name, said(&is))),
+                    }
                 }
             };
             if found.is_empty() {
@@ -670,14 +843,21 @@ fn naming(piece: String) -> Vec<String> {
 }
 
 #[export(name = "ntwk:packs/rules.start")]
-fn start(name: String, key: String) -> Value {
+fn start(name: String, members: Vec<String>, threshold: u32, key: String) -> Value {
     string((|| {
         set_up()?;
         let name = name.trim();
         if !is_title(name) {
             return Err(format!("a packs ntwk's name is one line, at most {} bytes", MAX_NAME));
         }
-        publish(&key, None, Vec::new(), format!("kind packs\nname {}\nnonce {:016x}\n", name, random_u64()))
+        let mut body = format!("kind packs\nname {}\nnonce {:016x}\n", name, random_u64());
+        if threshold > 0 || !members.is_empty() {
+            // unsaid: just more than half
+            body.push_str(&format!("quorum {}\n", if threshold > 0 { threshold as usize } else { members.len() / 2 + 1 }));
+            members.iter().for_each(|m| body.push_str(&format!("member {}{}\n", ED25519, m)));
+            quorum(&body)?;
+        }
+        publish(&key, None, Vec::new(), body)
     })())
 }
 
@@ -728,6 +908,37 @@ fn release(ntwk: String, pack: String, version: String, kind: String, hash: Stri
     })())
 }
 
+#[export(name = "ntwk:packs/rules.tag")]
+fn tag(ntwk: String, pack: String, tag: String, version: String, key: String) -> Value {
+    string((|| {
+        for (what, name) in [("pack", &pack), ("tag", &tag), ("version", &version)] {
+            if !is_name(name) {
+                return Err(misnamed(what, name));
+            }
+        }
+        if pack == "sha256" {
+            return Err("a pack named sha256 has no tags: pack:sha256:... is a hash".to_string());
+        }
+        let mut release = String::new();
+        let parents = heads(&ntwk, &key, |p, who, all| {
+            let name = p.genesis().map_or("", |(_, name)| name);
+            if p.members().is_none() {
+                return Err(format!("{} names no member nodes, so no tag in it could be final. They're named when a packs ntwk is started: `pack-registry new <name> --member <node's key>...`", name));
+            }
+            if !p.may(&pack, who, all) {
+                return Err(format!("{} may not tag {} in {}: its creator lets it with `pack-registry publisher {} {}`", who, pack, name, pack, who));
+            }
+            let (ns, clashes) = p.releases.get(&(pack.clone(), version.clone())).map(|ns| p.version(ns)).ok_or_else(|| format!("no release here is pack:{}@{}", pack, version))?;
+            if clashes {
+                return Err(format!("{}@{} was released as different things at once: release another version, and tag that", pack, version));
+            }
+            release = p.accepted[ns[0]].clone();
+            Ok(())
+        })?;
+        publish(&key, Some(&ntwk), parents, format!("kind tag\npack {}\ntag {}\nrelease {}{}\n", pack, tag, ID, release))
+    })())
+}
+
 #[export(name = "ntwk:packs/rules.follow")]
 fn follow(ntwk: String) -> Value {
     let r = set_up().and_then(|_| {
@@ -755,17 +966,22 @@ fn given(e: &Ev) -> Value {
     rec("given", vec![("id", s(&e.id)), ("ntwk", s(&e.ntwk)), ("parents", strings(&e.parents)), ("waits-for", all)])
 }
 
-/// Of the events the node told of, the ids of all but the accepts these rules wrote: there may be as many as
-/// events, and they needn't be read. The node tells of what an output is of first, as it was there first
-fn read_of(stored: &[Value]) -> Vec<String> {
+/// Of the events the node told of, the ids of the ones to read; and apart from them the accepts these rules wrote,
+/// as their ntwk and id: there may be as many as events, and they needn't be read. The node tells of what an output
+/// is of first, as it was there first
+fn read_of(stored: &[Value]) -> (Vec<String>, Vec<(String, String)>) {
     if !STATE.with(|st| st.produces) {
-        return stored.iter().map(|e| text(field(e, "id"))).collect();
+        return (stored.iter().map(|e| text(field(e, "id"))).collect(), Vec::new());
     }
-    let mut ids = Vec::new();
+    let (mut ids, mut accepts) = (Vec::new(), Vec::new());
     for e in stored {
         let ntwk = text(field(e, "sm"));
-        let (known, own) = STATE.with(|st| (st.outputs.contains_key(&ntwk), st.outputs.values().any(|o| *o == ntwk)));
+        let (known, own, consensus) = STATE.with(|st| (st.outputs.contains_key(&ntwk), st.outputs.values().any(|o| *o == ntwk), st.consensus.contains(&ntwk)));
+        if consensus {
+            continue;
+        }
         if own {
+            accepts.push((bare(ID, &ntwk).to_string(), bare(ID, &text(field(e, "id"))).to_string()));
             continue;
         }
         if !known {
@@ -778,7 +994,50 @@ fn read_of(stored: &[Value]) -> Vec<String> {
         }
         ids.push(text(field(e, "id")));
     }
-    ids
+    (ids, accepts)
+}
+
+/// Read which tags of a packs ntwk this node accepted before it started: which of two rivals it took, only its
+/// store still says. Before the first tag is delivered, as the next choice rests on it
+fn remember(ntwk: &str) -> Result<(), String> {
+    let mut took: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    if STATE.with(|st| st.produces) {
+        for ids in texts(Some(&ok(accepted_before(format!("{}{}", ID, ntwk), RULES.to_string()))?)).chunks(256) {
+            for e in items(&ok(node_events(ids.to_vec()))?).iter().map(read) {
+                if let Says::Tag { pack, tag, .. } = e.says {
+                    took.entry((pack, tag)).or_default().insert(e.id);
+                }
+            }
+        }
+    }
+    STATE.with_mut(|st| {
+        if let Some(p) = st.ntwks.get_mut(ntwk) {
+            (p.took, p.remembers) = (took, true);
+        }
+    });
+    Ok(())
+}
+
+/// Note what more of a packs ntwk is final, and write it. For one whose members are known
+fn settle(ntwk: &str) {
+    let input = format!("{}{}", ID, ntwk);
+    let why = |e: String| log(format!("packs-rules: what's final of {}: {}", &ntwk[..12], e));
+    match ok(quorum_final(input.clone(), RULES.to_string())) {
+        Ok(new) => STATE.with_mut(|st| {
+            if let Some(p) = st.ntwks.get_mut(ntwk) {
+                p.finals.extend(texts(Some(&new)).iter().map(|id| bare(ID, id).to_string()));
+            }
+        }),
+        Err(e) => return why(e),
+    }
+    if STATE.with(|st| st.produces) {
+        match quorum_write(input, RULES.to_string()) {
+            Ok(id) => {
+                STATE.with_mut(|st| st.consensus.insert(id));
+            }
+            Err(e) => why(e),
+        }
+    }
 }
 
 #[export(name = "ntwk:packs/rules.noted")]
@@ -789,8 +1048,8 @@ fn noted(msg: Vec<u8>) -> Value {
         return none();
     }
     let Value::Option { value: Some(n), .. } = notification(msg) else { return none() };
-    let ids = read_of(items(field(&n, "stored").unwrap_or(&Value::Bool(false))));
-    if ids.is_empty() {
+    let (ids, own) = read_of(items(field(&n, "stored").unwrap_or(&Value::Bool(false))));
+    if ids.is_empty() && own.is_empty() {
         return none();
     }
     let got = match ok(node_events(ids)) {
@@ -806,7 +1065,25 @@ fn noted(msg: Vec<u8>) -> Value {
         stored.push(rec("stored-event", vec![("id", s(&ev.id)), ("scopes", strings(&[ev.ntwk.clone()]))]));
         of.entry(ev.ntwk.clone()).or_default().push(ev);
     }
+    // whose packs ntwk's members said more
+    let mut heard: BTreeSet<String> = BTreeSet::new();
     for (ntwk, evs) in of {
+        if let Some(packs) = STATE.with(|st| st.members.get(&ntwk).cloned()) {
+            // a member's accepts: for the quorum rule to read, and here only to sync
+            STATE.with_mut(|st| st.ntwks.entry(ntwk.clone()).or_insert_with(|| Packs::new(&ntwk)).ids.extend(evs.into_iter().map(|e| e.id)));
+            heard.insert(packs);
+            continue;
+        }
+        let tags = evs.iter().any(|e| matches!(e.says, Says::Tag { .. }));
+        if tags && !STATE.with(|st| st.ntwks.get(&ntwk).is_some_and(|p| p.remembers || p.abstains)) {
+            STATE.with_mut(|st| {
+                st.ntwks.entry(ntwk.clone()).or_insert_with(|| Packs::new(&ntwk));
+            });
+            if let Err(e) = remember(&ntwk) {
+                log(format!("packs-rules: accepting nothing more of {}, as what this node accepted before can't be read: {}", &ntwk[..12], e));
+                STATE.with_mut(|st| st.ntwks.get_mut(&ntwk).unwrap().abstains = true);
+            }
+        }
         let new = causal_take(ntwk.clone(), list("given", evs.iter().map(given).collect()));
         let accepts = STATE.with_mut(|st| {
             let p = st.ntwks.entry(ntwk.clone()).or_insert_with(|| Packs::new(&ntwk));
@@ -819,24 +1096,51 @@ fn noted(msg: Vec<u8>) -> Value {
             for place in items(&new) {
                 let id = text(field(place, "id"));
                 p.deliver(&id);
-                if let Some(e) = p.events.get(&id).filter(|e| e.accepted.is_some()) {
-                    accepts.push(rec("accepted", vec![("event", s(&format!("{}{}", ID, id))), ("follows", strings(&named(e.follows.iter().cloned())))]));
+                if let Some(e) = p.events.get(&id).filter(|e| e.passed) {
+                    accepts.push(rec("accepted", vec![("event", s(&format!("{}{}", ID, id))), ("follows", strings(&named(e.after.iter().cloned())))]));
                 }
             }
             policy |= before != p.here();
             accepts
         });
-        if !accepts.is_empty() && STATE.with(|st| st.produces) {
+        let input = format!("{}{}", ID, ntwk);
+        if STATE.with(|st| st.ntwks[&ntwk].members().is_some() && st.ntwks[&ntwk].outputs.is_empty()) {
+            // its members' accepts sync with it from now on
+            match ok(quorum_outputs(input.clone(), RULES.to_string())) {
+                Ok(all) => STATE.with_mut(|st| {
+                    let all: Vec<String> = texts(Some(&all)).iter().map(|o| bare(ID, o).to_string()).collect();
+                    st.members.extend(all.iter().map(|o| (o.clone(), ntwk.clone())));
+                    st.ntwks.get_mut(&ntwk).unwrap().outputs = all;
+                }),
+                Err(e) => log(format!("packs-rules: the members of {}: {}", &ntwk[..12], e)),
+            }
+            // some may have come before it
+            heard.insert(ntwk.clone());
+            policy = true;
+        }
+        if !accepts.is_empty() && STATE.with(|st| st.produces && !st.ntwks[&ntwk].abstains) {
             // what the node couldn't take goes with the next ones, or at the next start
-            if let Err(e) = write_accepts(format!("{}{}", ID, ntwk), RULES.to_string(), list("accepted", accepts)) {
+            if let Err(e) = write_accepts(input, RULES.to_string(), list("accepted", accepts)) {
                 log(format!("packs-rules: writing what counts of {}: {}", &ntwk[..12], e));
             }
         }
     }
+    for (ntwk, id) in own {
+        let packs = STATE.with_mut(|st| {
+            st.ntwks.entry(ntwk.clone()).or_insert_with(|| Packs::new(&ntwk)).ids.insert(id.clone());
+            st.members.get(&ntwk).cloned()
+        });
+        // this node is a member: its word goes to the others
+        if let Some(packs) = packs {
+            stored.push(rec("stored-event", vec![("id", s(&id)), ("scopes", strings(&[ntwk]))]));
+            heard.insert(packs);
+        }
+    }
+    heard.iter().for_each(|ntwk| settle(ntwk));
     answer(stored, policy)
 }
 
-// ── ntwk:sync/app: a packs ntwk syncs with whoever has it ───────────────────
+// ── ntwk:sync/app: a packs ntwk syncs with whoever has it, and with it its members' accepting ntwks ──
 
 #[export(name = "ntwk:sync/app.key")]
 fn app_key() -> String {
@@ -864,12 +1168,16 @@ fn app_offer(_key: String) -> Vec<String> {
     if !STATE.is_set() {
         return Vec::new();
     }
-    STATE.with(|st| st.ntwks.values().filter(|p| p.here() || p.wanted).map(|p| p.id.clone()).collect())
+    STATE.with(|st| {
+        let all: BTreeSet<&String> = st.ntwks.values().filter(|p| p.here() || p.wanted).flat_map(|p| p.outputs.iter().chain([&p.id])).collect();
+        all.into_iter().cloned().collect()
+    })
 }
 
 #[export(name = "ntwk:sync/app.take-up")]
 fn app_take_up(key: String, scope: String) -> bool {
-    // another node of mine has a packs ntwk: so do I
+    // another node of mine has a packs ntwk: so do I. Or it's a member's accepts, and the genesis that says so is
+    // on its way
     let mine = is_hex(&scope) && !key.is_empty() && key == my_key();
     if mine {
         want(&scope);

@@ -2,7 +2,7 @@
 name = "packs-core"
 version = "0.1.0"
 edition = "2021"
-description = "The packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal and ntwk-client into one actor"
+description = "The packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal, ntwk-client, ntwk-accepting and ntwk-quorum into one actor"
 
 [workspace]
 

@@ -72,7 +72,8 @@
             cp ${wasms}/ntwk-node.wasm $out/
             cp ${ntwk}/node/manifest.toml $out/ntwk-node.toml
             ntwk-compose -o $out/packs-core.wasm ${wasm "core"}/packs_core.wasm \
-              ${wasm "rules"}/packs_rules.wasm ${wasms}/ntwk-sync.wasm ${wasms}/ntwk-causal.wasm ${wasms}/ntwk-client.wasm
+              ${wasm "rules"}/packs_rules.wasm ${wasms}/ntwk-sync.wasm ${wasms}/ntwk-causal.wasm ${wasms}/ntwk-client.wasm \
+              ${wasms}/ntwk-accepting.wasm ${wasms}/ntwk-quorum.wasm
           '';
 
           default =

@@ -20,20 +20,21 @@ This is step 1. Not yet: a keeper's list, `require` and `spawn-actor` taking `pa
 
 | command | |
 |---|---|
-| `me` | your key, for someone to let publish (`--as`: that identity's) |
-| `new <name>` | start a packs ntwk. A machine mostly follows one |
+| `me` | your key, for someone to let publish (`--as`: that identity's). `--node`: the key of the node that stays up here, to be a member (Tags, below) |
+| `new <name> [--member <node's key>]... [--quorum <n>]` | start a packs ntwk. A machine mostly follows one. It has tags if it names members |
 | `follow <id>` | have someone else's, by its id |
-| `ls [<pack>]` | what's released, and who may release it |
+| `ls [<pack>]` | what's released, who may release it, and its tags: each final, or not |
 | `publish <file> --name <pack> --version <version> [--manifest <toml>]` | release an actor's wasm, or a `.wisp` module |
+| `tag <pack> <tag> <version>` | have a tag name this version from now on, and wait until it's final |
 | `get <pack:...> [-o <file>]` | fetch a pack's bytes, and write them to a file. Without `-o` they're only kept here |
 | `publisher <pack> <key>` | as its creator, let a key release a pack |
 | `remove <pack> <key>` | and no longer |
 | `keep` | stay up, for the others to sync with |
 
-A pack goes by `pack:<name>@<version>`, or by its bytes, whoever released them: `pack:sha256:<hex>`. Names and
-versions are letters, digits and `. _ - +`, at most 64.
+A pack goes by `pack:<name>@<version>`, by a tag, `pack:<name>:<tag>`, or by its bytes, whoever released them:
+`pack:sha256:<hex>`. Names, versions and tags are letters, digits and `. _ - +`, at most 64.
 
-- **A version is released once.** There's no "latest". If one was released as two different things at the same
+- **A version is released once.** If one was released as two different things at the same
   moment, by nodes that couldn't know of each other, it's an error to get it, which lists them by their hashes.
 - **A manifest** is the actor's Theater manifest, for the grants it needs. Its `name`, `version` and `package` are left
   out of the release, which says them. `ls --json` and `get --json` show it.
@@ -51,6 +52,28 @@ until another node has what it wrote, and exits.
 **Where the bytes are:** in `~/.local/share/pack-registry/bytes`, which every node on this machine shares. What
 you publish is only there until someone gets it, so a node has to be up on this machine for others to. Nothing is
 deleted from it yet.
+
+### Tags
+
+`counter:latest` is an event a pack's publisher writes, and moves by writing the next. Nodes can hold different ones, so
+a packs ntwk names member nodes, and a tag counts once more than half of them have accepted it: it's **final**, for
+good. Three nodes on one machine, 2 of 3:
+
+```sh
+for n in one two three; do PACK_REGISTRY_HOME=~/packs/$n pack-registry keep & done        # each has a key of its own
+for n in one two three; do PACK_REGISTRY_HOME=~/packs/$n pack-registry me --node; done    # these
+
+pack-registry new packs --member <key> --member <key> --member <key>     # --quorum 2, if not said
+pack-registry publish counter.wasm --name counter --version 1.2.0
+pack-registry tag counter latest 1.2.0                                   # done once two of them have it
+pack-registry get pack:counter:latest -o counter.wasm
+```
+
+- `pack:counter:latest` is the last tag that's final. Until the next one is, it means what it did.
+- With too few members up, `tag` times out (124). It's written, and is final once enough of them are back.
+- Two tags at the same moment: a member accepts the one it has first. If that splits them, none may be final. Tag again:
+  a tag that follows them all settles it.
+- Members are named when a packs ntwk is started, and don't change after. One without any has no tags.
 
 ### Under a keeper
 
@@ -96,6 +119,7 @@ keep(piece) -> hash                               to release one: keep its piece
 release(ntwk, pack, version, type, pieces, manifest, key-name) -> id        and then write the event
 ```
 
+`tags(ntwk)` and `tag(ntwk, pack, tag, version, key-name)` list and write tags, and `fetch` takes a tag's name.
 `ntwk` is `""` for the one there is. `ntwk:packs/app.core` answers which actor the core is.
 
 ## How it's put together
@@ -113,12 +137,12 @@ packs-app                   app/              granted in src/runtime.rs, or a ke
 app/     the root actor: the tree above, and restarts
 rules/   packs-rules, a package: the events, which count, what a name means, the sync policy
 bytes/   packs-bytes, a crate with no I/O: pieces, the two messages about them, whom to ask next
-core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal and ntwk-client into
-         one actor, with packs-bytes built in
+core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal, ntwk-client,
+         ntwk-accepting and ntwk-quorum into one actor, with packs-bytes built in
 src/     the host: runtime.rs (the runtime and the root), lib.rs (App: running it, calling the core),
          main.rs (keep), oneshot.rs (the commands), names.rs
-tests/   rules.rs, what counts, in several orders; core.rs, apps syncing, and peers that lie;
-         commands.rs, the binary's commands, and two keepers
+tests/   rules.rs, what counts and what's final, in several orders; core.rs, apps syncing, and peers that lie;
+         commands.rs, the binary's commands, two keepers, and three nodes that are a quorum
 ```
 
 The events' bodies, and which of them count, are in [rules/rules.pact](rules/rules.pact); how bytes travel is in
@@ -156,4 +180,5 @@ It works as in ntwk-tickets (see its README).
 - Steps 2 and 3: `pack:` names in a keeper's list, `require` and `spawn-actor`; and a first real release.
 - Deleting bytes no one needs any more.
 - A key that was stolen can sign a release that doesn't follow its removal, and it counts. `pack:sha256:` isn't
-  affected. Refusing one takes nodes that agree: a quorum (ticket t-0b8bcf).
+  affected. Refusing one takes nodes that agree: the members could, as they do on tags.
+- Changing a packs ntwk's members: one that's lost for good is gone until there's a new packs ntwk.

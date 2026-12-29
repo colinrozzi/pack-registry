@@ -19,14 +19,19 @@ use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: pack-registry keep                 a node that stays up, for the others to sync with
        pack-registry <command> [options]    one command:
-         me                                 your key (or with --as, that identity's), to be let publish by
-         new <name>                         start a packs ntwk: you say who may release what in it
+         me [--node]                        your key (or with --as, that identity's), to be let publish by;
+                                            with --node, that of the node that stays up here, to be a member by
+         new <name> [--member <node's key>]... [--quorum <n>]
+                                            start a packs ntwk: you say who may release what in it. A tag in
+                                            it is final once n of the members accept it (more than half)
          follow <id>                        have someone else's, by its id
-         ls [<pack>]                        what's released
+         ls [<pack>]                        what's released, and its tags: final, or not
          publish <file> --name <pack> --version <version> [--manifest <toml>]
                                             release an actor's wasm, or a .wisp module
-         get <pack:...> [-o <file>]         fetch a pack's bytes, by pack:<name>@<version> or
-                                            pack:sha256:<hex>, and write them to a file
+         tag <pack> <tag> <version>         have pack:<pack>:<tag> name this version from now on, and wait
+                                            until it's final
+         get <pack:...> [-o <file>]         fetch a pack's bytes, by pack:<name>@<version>, pack:<name>:<tag>
+                                            or pack:sha256:<hex>, and write them to a file
          publisher <pack> <key>             let a key release a pack
          remove <pack> <key>                and no longer
        each with [--json], [--timeout <seconds>] (60), and [--as runner|coordinator]: signed by this
