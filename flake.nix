@@ -1,0 +1,127 @@
+{
+  description = "pack-registry: packs, distributed as a ntwk";
+
+  inputs = {
+    # Its packages: the wasms the core is composed with and ntwk-host embeds. The same revision as
+    # ntwk-host and ntwk-syncer in Cargo.lock: tools/update-deps.sh moves both
+    ntwk.url = "github:colinrozzi/ntwk";
+
+    # the same Rust as ntwk's
+    nixpkgs.follows = "ntwk/nixpkgs";
+
+    # What runs the app on a machine: only the tests use it
+    keeper.url = "github:colinrozzi/keeper";
+  };
+
+  outputs = { self, nixpkgs, ntwk, keeper, ... }:
+    let
+      inherit (nixpkgs) lib;
+      eachSystem = f: lib.genAttrs (lib.attrNames ntwk.packages) (system:
+        f nixpkgs.legacyPackages.${system} ntwk.packages.${system} system);
+
+      # What's wrong if Cargo.lock and flake.lock have different ntwks, or ""
+      mismatch =
+        let
+          source = (lib.findFirst (p: p.name == "ntwk-host") { } (lib.importTOML ./Cargo.lock).package).source or "";
+          crates = lib.last (lib.splitString "#" source);
+          wasms = ntwk.rev or "a local checkout";
+        in
+        lib.optionalString (crates != wasms) ''
+          two different ntwks: tools/update-deps.sh takes the newest for both
+            Cargo.lock (ntwk-host, ntwk-syncer): ${if source == "" then "a local checkout (tools/local-deps.sh is on: use ./build.sh)" else crates}
+            flake.lock (its wasms): ${wasms}'';
+
+      vendored = lockFile: { inherit lockFile; allowBuiltinFetchGit = true; };
+    in
+    {
+      packages = eachSystem (pkgs: ntwkPkgs: _:
+        let
+          # One of the actors, built as build.sh does. The core's manifest is for the root, which has it
+          # built in; bytes/ is for the core
+          wasm = dir: pkgs.stdenv.mkDerivation {
+            name = "packs-${dir}";
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [ (./. + "/${dir}") ./core/manifest.toml ./bytes ];
+            };
+            sourceRoot = "source/${dir}";
+            cargoDeps = pkgs.rustPlatform.importCargoLock (vendored (./. + "/${dir}/Cargo.lock"));
+            nativeBuildInputs = with pkgs; [ cargo rustc lld rustPlatform.cargoSetupHook ];
+            buildPhase = ''
+              runHook preBuild
+              cargo build --release --offline --locked --target wasm32-unknown-unknown --target-dir target
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              install -Dm644 -t $out target/wasm32-unknown-unknown/release/*.wasm
+              runHook postInstall
+            '';
+            # the wasm as cargo made it
+            dontFixup = true;
+          };
+          wasms = ntwkPkgs.default;
+        in
+        rec {
+          # The app without its host, for another to run it (a keeper): its root, packs-app.wasm; the
+          # packages that spawns, each by its file's name; and the manifest its node runs with, which
+          # its setup takes. No binary, so no check that Cargo.lock has the same ntwk
+          app = pkgs.runCommand "packs-app" { nativeBuildInputs = [ ntwkPkgs.ntwk-compose ]; } ''
+            mkdir $out
+            cp ${wasm "app"}/packs_app.wasm $out/packs-app.wasm
+            cp ${wasms}/ntwk-node.wasm $out/
+            cp ${ntwk}/node/manifest.toml $out/ntwk-node.toml
+            ntwk-compose -o $out/packs-core.wasm ${wasm "core"}/packs_core.wasm \
+              ${wasm "rules"}/packs_rules.wasm ${wasms}/ntwk-sync.wasm ${wasms}/ntwk-causal.wasm ${wasms}/ntwk-client.wasm
+          '';
+
+          default =
+            if mismatch != "" then throw mismatch else
+            pkgs.rustPlatform.buildRustPackage {
+              pname = "pack-registry";
+              version = (lib.importTOML ./Cargo.toml).package.version;
+              src = lib.fileset.toSource {
+                root = ./.;
+                fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./bytes ];
+              };
+              cargoLock = vendored ./Cargo.lock;
+              nativeBuildInputs = [ pkgs.pkg-config ];
+              # nixpkgs has aws-lc-sys and zstd-sys use the system's
+              buildInputs = [ pkgs.aws-lc pkgs.zstd ];
+              # ntwk-host and ntwk-syncer embed the node and the syncer from here
+              NTWK_WASMS = "${wasms}";
+              # where src/runtime.rs embeds the actors from
+              preBuild = ''
+                install -Dm644 ${app}/packs-app.wasm app/target/wasm32-unknown-unknown/release/packs_app.wasm
+                install -Dm644 -t build ${app}/packs-core.wasm
+              '';
+              # the tests talk over loopback
+              doCheck = false;
+              meta.mainProgram = "pack-registry";
+            };
+        });
+
+      devShells = eachSystem (pkgs: ntwkPkgs: system:
+        let
+          shell = more: pkgs.mkShell ({
+            packages = [ ntwkPkgs.ntwk-compose ] ++ (with pkgs; [ cargo rustc clippy rustfmt lld pkg-config ]);
+            buildInputs = [ pkgs.openssl ] ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.libiconv;
+            # build.sh stops on this
+            NTWK_MISMATCH = mismatch;
+            shellHook = ''
+              export NTWK_WASMS="''${NTWK_LOCAL_WASMS:-${ntwkPkgs.default}}"
+            '';
+          } // more);
+        in
+        {
+          # what build.sh needs
+          default = shell { };
+
+          # and what the tests need besides: a keeper, and the app for it, as nix builds it from here
+          test = shell {
+            KEEPER = lib.getExe keeper.packages.${system}.default;
+            PACKS_APP = "${self.packages.${system}.app}";
+          };
+        });
+    };
+}

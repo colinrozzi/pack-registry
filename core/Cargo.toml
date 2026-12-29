@@ -1,0 +1,19 @@
+[package]
+name = "packs-core"
+version = "0.1.0"
+edition = "2021"
+description = "The packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal and ntwk-client into one actor"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+packs-bytes = { path = "../bytes" }
+packr-guest = "0.24"
+theater-guest = { git = "https://github.com/colinrozzi/theater", branch = "main" }
+
+[profile.release]
+opt-level = "s"
+lto = true

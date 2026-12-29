@@ -1,0 +1,10 @@
+[package]
+name = "packs-bytes"
+version = "0.1.0"
+edition = "2021"
+description = "How packs' bytes move between nodes: pieces, asked for by hash. No I/O"
+
+[workspace]
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }

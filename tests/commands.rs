@@ -1,0 +1,222 @@
+//! The one-shot commands, as a script runs them: the built binary, a process each, against a `keep` that's
+//! one too, or keepers with the app as nix builds it for them (`nix develop .#test` says where both are).
+//! Everything they'd share with yours (homes, keys, the peers folder) is in a folder of the test's.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use serde_json::Value;
+
+struct World {
+    dir: tempfile::TempDir,
+}
+
+/// Someone at a machine: their keys, and the machine's homes and peers folder
+#[derive(Clone, Copy)]
+struct Someone<'a> {
+    world: &'a World,
+    keys: &'static str,
+    machine: &'static str,
+}
+
+/// A process that's stopped however the test ends
+struct Kill(Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl World {
+    fn new() -> World {
+        World { dir: tempfile::tempdir().unwrap() }
+    }
+
+    fn at(&self, p: &str) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join(p)
+    }
+
+    /// Write a file: its path
+    fn file(&self, name: &str, data: &[u8]) -> String {
+        std::fs::write(self.at(name), data).unwrap();
+        self.at(name).to_string_lossy().into_owned()
+    }
+
+    fn on(&self, machine: &'static str) -> Someone<'_> {
+        Someone { world: self, keys: "me", machine }
+    }
+}
+
+impl Someone<'_> {
+    fn at(&self, p: &str) -> PathBuf {
+        self.world.at(self.machine).join(p)
+    }
+
+    fn env(&self, mut c: Command) -> Command {
+        c.env("PACK_REGISTRY_HOME", self.at("packs")).env("NTWK_KEYS", self.world.at("keys").join(self.keys)).env("NTWK_PEERS", self.at("peers")).env("KEEPER_HOME", self.at("keeper"));
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pack-registry"));
+        c.args(args);
+        self.env(c)
+    }
+
+    /// Run what stays up, until it's listed among the packs nodes
+    async fn up(&self, mut c: Command) -> Kill {
+        let k = Kill(c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        for _ in 0..600 {
+            // a tunnel is a file there too, but isn't named by an address
+            if std::fs::read_dir(self.at("peers/packs")).is_ok_and(|d| d.flatten().any(|f| f.file_name().to_string_lossy().starts_with("127."))) {
+                return k;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("it didn't start");
+    }
+
+    async fn keep(&self) -> Kill {
+        self.up(self.command(&["keep"])).await
+    }
+
+    /// A keeper with examples/keep.toml, but for where things are, that syncs here
+    async fn keeper(&self, sync: &str) -> Kill {
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("no ${name}: run the tests in nix develop .#test"));
+        let mut list = include_str!("../examples/keep.toml").to_string();
+        for (from, to) in [
+            ("~/.local/share/keeper/packages/packs/packs-app.wasm\"", format!("{}/packs-app.wasm\"", env("PACKS_APP"))),
+            ("~/.local/share/pack-registry\"", format!("{}\"", self.at("packs").display())),
+            ("127.0.0.1:7804", sync.to_string()),
+        ] {
+            assert_eq!(list.matches(from).count(), 1, "{from}");
+            list = list.replace(from, &to);
+        }
+        assert!(!list.lines().any(|l| !l.starts_with('#') && l.contains('~')), "nothing of yours: {list}");
+        std::fs::create_dir_all(self.at("")).unwrap();
+        std::fs::write(self.at("keep.toml"), list).unwrap();
+        let mut c = Command::new(env("KEEPER"));
+        c.arg("run").arg("--list").arg(self.at("keep.toml"));
+        self.up(self.env(c)).await
+    }
+
+    /// Run a command to its end, with longer than its own minute: every test runs at once
+    fn cmd(&self, args: &[&str]) -> impl std::future::Future<Output = Output> + 'static {
+        let mut all = vec![args[0], "--timeout", "120"];
+        all.extend(&args[1..]);
+        let c = self.command(&all).spawn().unwrap();
+        async move { tokio::task::spawn_blocking(move || c.wait_with_output().unwrap()).await.unwrap() }
+    }
+
+    /// Run a command that should succeed: its stdout
+    async fn ok(&self, args: &[&str]) -> String {
+        let o = self.cmd(args).await;
+        assert!(o.status.success(), "{args:?}: {o:?}");
+        out(&o)
+    }
+
+    async fn json(&self, args: &[&str]) -> Value {
+        let mut all = vec![args[0], "--json"];
+        all.extend(&args[1..]);
+        serde_json::from_str(&self.ok(&all).await).unwrap()
+    }
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).trim().to_string()
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_else(|| panic!("{v} isn't text"))
+}
+
+/// Something that starts as a wasm does, and is a few pieces long
+fn wasm() -> Vec<u8> {
+    b"\0asm".iter().copied().chain((0u32..100_000).flat_map(|n| n.wrapping_mul(2654435761).to_le_bytes())).collect()
+}
+
+/// Two machines of mine, each with a keeper. The mac can reach the box, as through an ssh tunnel, and the box
+/// can't reach the mac: what's released on the mac is got on the box, the same bytes
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_machine_gets_what_another_released_each_under_a_keeper() {
+    let w = World::new();
+    let (mac, there) = (w.on("mac"), w.on("box"));
+    let (near, far) = (ntwk_syncer::free_address().unwrap(), ntwk_syncer::free_address().unwrap());
+    std::fs::create_dir_all(mac.at("peers/packs")).unwrap();
+    std::fs::write(mac.at("peers/packs/box"), format!("{far}\n")).unwrap();
+    let (_m, _b) = tokio::join!(mac.keeper(&near), there.keeper(&far));
+
+    let packs = mac.json(&["new", "ours"]).await;
+    let (file, manifest) = (w.file("counter.wasm", &wasm()), w.file("counter.toml", b"name = \"x\"\npackage = \"x.wasm\"\n[[handler]]\ntype = \"rpc\"\n"));
+    let released = mac.json(&["publish", &file, "--name", "counter", "--version", "1.2.0", "--manifest", &manifest]).await;
+    assert_eq!((text(&released["type"]), text(&released["manifest"]), &released["ntwk"]), ("actor", "[[handler]]\ntype = \"rpc\"\n", &packs["id"]));
+    assert!(there.at("packs/bytes").read_dir().map_or(true, |mut d| d.next().is_none()), "the box has none of it yet");
+
+    let mut ls = Value::Null;
+    for _ in 0..50 {
+        ls = there.json(&["ls"]).await;
+        if ls[0]["releases"].as_array().is_some_and(|r| !r.is_empty()) {
+            break;
+        }
+    }
+    assert_eq!(ls[0]["releases"], serde_json::json!([released]));
+    let to = w.at("got.wasm");
+    assert_eq!(there.json(&["get", "pack:counter@1.2.0", "-o", to.to_str().unwrap()]).await, released);
+    assert!(std::fs::read(&to).unwrap() == wasm(), "the same bytes");
+    let why = there.cmd(&["get", "pack:counter@1.3.0"]).await;
+    assert!(why.status.code() == Some(1) && err(&why).contains("no release here is pack:counter@1.3.0"), "{why:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creator_lets_a_runner_release_a_pack_and_no_longer() {
+    let w = World::new();
+    let me = w.on("here");
+    let file = w.file("list.wisp", b"(define (list . x) x)\n");
+    let publish = |version: &'static str, who: &'static [&'static str]| {
+        let file = file.clone();
+        async move { me.cmd(&[&["publish", &file, "--name", "list", "--version", version], who].concat()).await }
+    };
+    // with no other node up nothing is written, and what can't be a pack isn't one
+    let (alone, not) = tokio::join!(me.cmd(&["new", "ours"]), me.cmd(&["publish", "Cargo.toml", "--name", "x", "--version", "1"]));
+    assert_eq!((alone.status.code(), not.status.code()), (Some(3), Some(1)), "{alone:?} {not:?}");
+    assert!(err(&alone).contains("nothing was written") && err(&not).contains("neither an actor's wasm nor a .wisp module"));
+
+    let _k = me.keep().await;
+    let none = publish("1", &[]).await;
+    assert!(err(&none).contains("no packs ntwk is here"), "{none:?}");
+    me.ok(&["new", "ours"]).await;
+    Someone { keys: "runner", ..me }.ok(&["me"]).await;
+    std::fs::copy(w.at("keys/runner/ntwk-me.key"), w.at("keys/me/ntwk-runner.key")).unwrap();
+    let (mine, runner) = tokio::join!(me.ok(&["me"]), me.ok(&["me", "--as", "runner"]));
+    assert_ne!(mine, runner);
+
+    // refused, and it says what to run, which lets it
+    let o = publish("1", &["--as", "runner"]).await;
+    assert_eq!(o.status.code(), Some(1));
+    let said = err(&o);
+    let words: Vec<&str> = said.split('`').nth(1).unwrap_or_else(|| panic!("{said}")).split(' ').collect();
+    assert_eq!(words, ["pack-registry", "publisher", "list", &runner]);
+    me.ok(&words[1..]).await;
+    let o = publish("1", &["--as", "runner"]).await;
+    assert!(o.status.success(), "{o:?}");
+    let again = publish("1", &[]).await;
+    assert!(err(&again).contains("released already"), "{again:?}");
+    let ls = me.ok(&["ls", "list"]).await;
+    assert!(ls.contains("pack:list@1  module  pack:sha256:") && ls.contains(&format!("publisher of list: {runner}")), "{ls}");
+
+    me.ok(&["remove", "list", &runner]).await;
+    let o = publish("2", &["--as", "runner"]).await;
+    assert!(err(&o).contains("may not release list"), "{o:?}");
+    // who's no publisher is removed already: nothing to write
+    let before = me.json(&["ls"]).await;
+    me.ok(&["remove", "list", &runner]).await;
+    assert_eq!(me.json(&["ls"]).await, before);
+}

@@ -1,0 +1,43 @@
+# For a keeper's list: what `pack-registry keep` does, in the same home, so only one of them runs at a
+# time. The package is this flake's: put it where this says with
+#   nix build <this repo>#app -o ~/.local/share/keeper/packages/packs
+
+[app.packs]
+# always the same, for another machine to reach through a tunnel (README: Another machine)
+sync = "127.0.0.1:7804"
+package = "~/.local/share/keeper/packages/packs/packs-app.wasm"
+spawns = ["ntwk-node", "packs-core"]
+home = "~/.local/share/pack-registry"
+[app.packs.setup]
+call = "ntwk:packs/app.setup"
+# where its node keeps its events, and it keeps packs' bytes, which commands on this machine share; and the
+# name of another key of yours it may write with ("": none)
+args = ["{home}/node", "{home}/bytes", "{sync}", "", { file = "ntwk-node.toml" }]
+[app.packs.peers]
+interface = "ntwk:packs/peers"
+folder = "packs"
+[app.packs.permission_policy.runtime]
+type = "restrict"
+config = { children = true, built_in_only = true }
+[[app.packs.handler]]
+type = "self"
+[[app.packs.handler]]
+type = "rpc"
+[[app.packs.handler]]
+type = "message-server"
+[[app.packs.handler]]
+type = "random"
+[[app.packs.handler]]
+type = "lifecycle"
+[[app.packs.handler]]
+type = "runtime"
+[[app.packs.handler]]
+type = "filesystem"
+path = "{home}"
+[[app.packs.handler]]
+type = "keys"
+# yours, and its node's own, which the node makes on its first start
+keys = ["ntwk-me", "ntwk-node-*"]
+[[app.packs.handler]]
+type = "tcp"
+allowed_listen = ["{sync}"]
