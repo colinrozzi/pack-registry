@@ -89,6 +89,10 @@ cat examples/keep.toml >> ~/.config/keeper/keep.toml      # and read it
 and start the keeper again, as it reads its list once. One keeper has one `ntwk-node`, so its apps have to be built
 with the same ntwk (their flake.locks): it refuses a list with two.
 
+A host needn't have the app's packages by name. Whoever spawns `packs-app` can find the wasms of `ntwk-node` and
+`packs-core` itself, and give them to `ntwk:packs/app.setup-from`, after `setup`'s arguments. Its grant of `runtime` is
+then `{ children = true }`, as `built_in_only` would refuse them. A keeper uses `setup` until it resolves `pack:` names.
+
 ### Another machine
 
 Nodes find each other in a folder, `$NTWK_PEERS/packs` (`~/.local/share/ntwk/peers/packs`): each file in it is an
@@ -142,7 +146,7 @@ core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-caus
 src/     the host: runtime.rs (the runtime and the root), lib.rs (App: running it, calling the core),
          main.rs (keep), oneshot.rs (the commands), names.rs
 tests/   rules.rs, what counts and what's final, in several orders; core.rs, apps syncing, and peers that lie;
-         commands.rs, the binary's commands, two keepers, and three nodes that are a quorum
+         commands.rs, the binary's commands, two keepers, and three nodes that are a quorum; app.rs, the app from its wasms
 ```
 
 The events' bodies, and which of them count, are in [rules/rules.pact](rules/rules.pact); how bytes travel is in

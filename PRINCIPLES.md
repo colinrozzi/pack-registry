@@ -149,3 +149,13 @@ the node is a member of it.
 **So:** **a change to what counts needs a new version in `RULES`** (rules/src/lib.rs), which makes it a new output.
 
 *As in tickets and chat (tickets t-adc6a01ef41f and t-59472b).*
+
+## A package's name is resolved where the spawner is
+
+Never in a table of the host's. The runtime is given bytes.
+
+**So:** the app takes its children's wasms from whoever spawns it (`ntwk:packs/app.setup-from`), and keeps them, as it
+starts a child again from the same bytes. `setup`, whose children the host has built in by name, stays only until a
+keeper resolves `pack:` names itself.
+
+*Colin, 2026-12-28 (ticket t-ba9a91b67b52). That the app keeps the bytes: decided in building, there.*

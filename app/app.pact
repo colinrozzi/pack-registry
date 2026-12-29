@@ -11,10 +11,11 @@
 // core is running.
 //
 // Any Theater host can run it (pack-registry, src/runtime.rs, or a keeper): it needs the handlers
-// self, rpc, message-server, random, lifecycle, runtime (its children, from the built-in packages
-// ntwk-node and packs-core), filesystem (its files), keys (ntwk-me, ntwk-node-*) and tcp (listening where it
-// syncs); one call of setup, whose arguments are text; and then ntwk:packs/peers' add-peer, for
-// each other core it hears of, and tick, every few seconds.
+// self, rpc, message-server, random, lifecycle, runtime (its children: the built-in packages
+// ntwk-node and packs-core, or wasms it's given, which a built_in_only grant refuses), filesystem
+// (its files), keys (ntwk-me, ntwk-node-*) and tcp (listening where it syncs); one call of setup,
+// whose arguments are text, or of setup-from, which takes the children's wasms too; and then
+// ntwk:packs/peers' add-peer, for each other core it hears of, and tick, every few seconds.
 
 variant spawn-failure {
     bad-manifest(string),
@@ -73,6 +74,9 @@ exports {
     // (ntwk-runner, ...; "": none); and the manifest its node runs with (ntwk-host's NODE_MANIFEST).
     // Answers the core's id
     ntwk:packs/app.setup: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string) -> result<string, string>,
+    // the same for a host that has no ntwk-node or packs-core built in: with the wasm of each, which it's
+    // started again from too. Whoever calls has found them (by their pack: names, say)
+    ntwk:packs/app.setup-from: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string, node-wasm: list<u8>, core-wasm: list<u8>) -> result<string, string>,
     // the core running now (a restart makes a new one)
     ntwk:packs/app.core: func() -> result<string, string>,
 
