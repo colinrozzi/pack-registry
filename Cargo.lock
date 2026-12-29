@@ -1749,7 +1749,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "ntwk-accepting"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#6cb3c02166fbab6e1881f1d12b76473e0f2ccd5f"
 dependencies = [
  "ntwk-event",
 ]
@@ -1757,7 +1757,7 @@ dependencies = [
 [[package]]
 name = "ntwk-event"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#6cb3c02166fbab6e1881f1d12b76473e0f2ccd5f"
 dependencies = [
  "sha2",
 ]
@@ -1765,7 +1765,7 @@ dependencies = [
 [[package]]
 name = "ntwk-host"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#6cb3c02166fbab6e1881f1d12b76473e0f2ccd5f"
 dependencies = [
  "serde",
  "theater",
@@ -1782,7 +1782,7 @@ dependencies = [
 [[package]]
 name = "ntwk-quorum"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#6cb3c02166fbab6e1881f1d12b76473e0f2ccd5f"
 dependencies = [
  "ntwk-accepting",
  "ntwk-event",
@@ -1791,7 +1791,7 @@ dependencies = [
 [[package]]
 name = "ntwk-sync"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#6cb3c02166fbab6e1881f1d12b76473e0f2ccd5f"
 dependencies = [
  "ed25519-dalek",
  "ntwk-event",
@@ -1800,7 +1800,7 @@ dependencies = [
 [[package]]
 name = "ntwk-syncer"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/ntwk?branch=main#e635b850925d5a274c24e66c2f85f57ca425f657"
+source = "git+https://github.com/colinrozzi/ntwk?branch=main#6cb3c02166fbab6e1881f1d12b76473e0f2ccd5f"
 dependencies = [
  "ntwk-host",
  "serde",
@@ -2867,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "theater"
 version = "0.3.30"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2899,7 +2899,7 @@ dependencies = [
 [[package]]
 name = "theater-chain"
 version = "0.3.11"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "console",
  "hex",
@@ -2912,7 +2912,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-filesystem"
 version = "0.3.1"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "theater",
@@ -2924,7 +2924,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-keys"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2947,7 +2947,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-lifecycle"
 version = "0.3.14"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "theater",
@@ -2958,7 +2958,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-message-server"
 version = "0.3.13"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "serde",
@@ -2973,7 +2973,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-random"
 version = "0.1.1"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -2987,7 +2987,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-rpc"
 version = "0.3.12"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "serde",
@@ -2999,7 +2999,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-runtime"
 version = "0.3.0"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "serde",
@@ -3013,7 +3013,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-self"
 version = "0.3.14"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "serde",
@@ -3025,7 +3025,7 @@ dependencies = [
 [[package]]
 name = "theater-handler-tcp"
 version = "0.3.23"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "rustls 0.23.49",
@@ -3043,7 +3043,7 @@ dependencies = [
 [[package]]
 name = "theater-native"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "theater",
  "tokio",
@@ -3052,7 +3052,7 @@ dependencies = [
 [[package]]
 name = "theater-store"
 version = "0.1.0"
-source = "git+https://github.com/colinrozzi/theater?branch=main#01a14267b54346cf685ceade1f9b67817355a7cf"
+source = "git+https://github.com/colinrozzi/theater?branch=main#a347ab9b5f5c7ad46611c2bb070f273153fcab8d"
 dependencies = [
  "anyhow",
  "hex",
