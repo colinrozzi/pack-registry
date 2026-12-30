@@ -25,3 +25,10 @@ runs:
         extra-conf: |
           extra-trusted-public-keys = box-1:+V6i0m3IAytWdHiS/R0o/Git7VMLZ28WCaxHj2jS6gA=
           ${{ env.NIX_CACHE_CONF }}
+    - name: The cache answers
+      if: inputs.cache-password != ''
+      shell: bash
+      run: |
+        echo "with the password: $(curl -s -o /dev/null -w '%{http_code}' --netrc-file "$RUNNER_TEMP/netrc" https://cache.colinrozzi.com/nix-cache-info)"
+        echo "nix's netrc-file: $(nix config show netrc-file)"
+        sudo test -r "$(nix config show netrc-file)" && echo "root can read it"
