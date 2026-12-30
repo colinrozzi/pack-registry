@@ -16,12 +16,16 @@
 //! [`Frames`] takes these out of what arrives on a connection. [`Seeking`] is what a node is looking for:
 //! which peer to ask for what, a piece at a time, and who next when one hasn't got it, sends
 //! something else, goes, or doesn't answer.
+//!
+//! A ntwk's genesis goes by its hash too, which is the ntwk's id. So a node asks what a ntwk is that a peer
+//! offers it in the same two frames: `ask <id> 0`, and the bytes are the genesis's text. [`Offered`] is whom it
+//! has yet to ask, and what.
 
 #![no_std]
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -272,5 +276,65 @@ impl Seeking {
         self.now += 1;
         let now = self.now;
         self.give_up(|_, until| until <= now);
+    }
+}
+
+// ── what's offered ──────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Offers {
+    left: VecDeque<String>,
+    asked: Option<String>,
+    /// it couldn't say: it's still getting it itself, or is a node that doesn't answer this
+    unsaid: VecDeque<String>,
+}
+
+/// The ntwks that peers offer and this node hasn't got: each peer is asked for the genesis of one at a time. Told
+/// once, whatever it says; one that couldn't say is asked again, one ntwk a tick
+#[derive(Default)]
+pub struct Offered(BTreeMap<String, Offers>);
+
+impl Offered {
+    pub fn offered(&mut self, conn: &str, ntwks: Vec<String>) {
+        if !ntwks.is_empty() {
+            self.0.entry(conn.to_string()).or_default().left.extend(ntwks);
+        }
+    }
+
+    /// The peers that can be asked now
+    pub fn free(&self) -> Vec<String> {
+        self.0.iter().filter(|(_, o)| o.asked.is_none() && !o.left.is_empty()).map(|(conn, _)| conn.clone()).collect()
+    }
+
+    /// What to ask one of those next: `asking` says so. Ones this node has by now needn't be
+    pub fn next(&mut self, conn: &str) -> Option<String> {
+        self.0.get_mut(conn)?.left.pop_front()
+    }
+
+    pub fn asking(&mut self, conn: &str, ntwk: String) {
+        if let Some(o) = self.0.get_mut(conn) {
+            o.asked = Some(ntwk);
+        }
+    }
+
+    /// Bytes came. None: they answer no question of these. Otherwise, whether they're the genesis
+    pub fn answered(&mut self, conn: &str, hash: &str, data: &[u8]) -> Option<bool> {
+        let o = self.0.get_mut(conn)?;
+        let ntwk = o.asked.take_if(|asked| asked == hash)?;
+        if data.is_empty() {
+            o.unsaid.push_back(ntwk);
+        }
+        Some(!data.is_empty() && sha256(data) == hash)
+    }
+
+    pub fn closed(&mut self, conn: &str) {
+        self.0.remove(conn);
+    }
+
+    /// Time passes: ask each peer again for one that it couldn't say
+    pub fn tick(&mut self) {
+        for o in self.0.values_mut() {
+            o.left.extend(o.unsaid.pop_front());
+        }
     }
 }

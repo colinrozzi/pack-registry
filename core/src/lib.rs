@@ -5,6 +5,8 @@
 //!   refreshes; the new events are pushed.
 //! - bytes from a peer are taken apart into frames. The ones about pieces are answered here, once the
 //!   peer has proved its key; the rest go to the protocol, and what it answers goes back out.
+//! - a peer offers a ntwk that isn't here: it's asked for the genesis, and if that names this node a member, it's
+//!   followed from then on.
 //!
 //! The protocol calls into the rules (ntwk:sync/app) while it runs: nothing here holds state
 //! across a call into another package.
@@ -20,7 +22,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use packr_guest::{export, import, pack_types, Value, ValueType};
-use packs_bytes::{ask, bytes, is_hash, sha256, Do, Frame, Frames, Hash, Seeking, PIECE};
+use packs_bytes::{ask, bytes, is_hash, sha256, Do, Frame, Frames, Hash, Offered, Seeking, PIECE};
 use theater_guest::StateCell;
 
 packr_guest::setup_guest!();
@@ -88,6 +90,14 @@ fn rules_release(ntwk: String, pack: String, version: String, kind: String, hash
 fn rules_tag(ntwk: String, pack: String, tag: String, version: String, key_name: String) -> Result<String, String>;
 #[import(module = "ntwk:packs/rules", name = "follow")]
 fn rules_follow(ntwk: String) -> Result<(), String>;
+#[import(module = "ntwk:packs/rules", name = "offered")]
+fn rules_offered() -> Vec<String>;
+#[import(module = "ntwk:packs/rules", name = "syncs")]
+fn rules_syncs(ntwk: String) -> bool;
+#[import(module = "ntwk:packs/rules", name = "genesis")]
+fn rules_genesis(ntwk: String) -> Value;
+#[import(module = "ntwk:packs/rules", name = "join")]
+fn rules_join(genesis: Vec<u8>) -> bool;
 #[import(module = "ntwk:packs/rules", name = "held")]
 fn rules_held(id: String) -> bool;
 #[import(module = "ntwk:packs/rules", name = "noted")]
@@ -121,6 +131,7 @@ struct State {
     /// what's come on each connection, and isn't a frame yet
     frames: BTreeMap<String, Frames>,
     seeking: Seeking,
+    offered: Offered,
     /// the pieces read or written since this started, so known to be here and right
     kept: BTreeSet<String>,
     /// releases whose pieces are all here: whether they make its hash
@@ -234,6 +245,7 @@ fn forget(conn: &str) {
     STATE.with_mut(|st| {
         st.frames.remove(conn);
         st.seeking.closed(conn);
+        st.offered.closed(conn);
         for p in st.peers.iter_mut() {
             if p.conn.as_deref() == Some(conn) {
                 p.conn = None;
@@ -323,10 +335,35 @@ fn do_all(todo: Vec<Do>) {
     }
 }
 
-/// A peer asked for a piece. It's told only of ones that a release in a packs ntwk it syncs names
+/// Ask peers what the ntwks are that they offer and this node hasn't got
+fn ask_what() {
+    for conn in STATE.with(|st| st.offered.free()) {
+        while let Some(ntwk) = STATE.with_mut(|st| st.offered.next(&conn)) {
+            if !rules_syncs(ntwk.clone()) {
+                STATE.with_mut(|st| st.offered.asking(&conn, ntwk.clone()));
+                send(&conn, ask(&ntwk, 0));
+                break;
+            }
+        }
+    }
+}
+
+/// Follow a packs ntwk from now on: offer it to whoever's connected, and reach any peer that isn't yet
+fn followed() {
+    act(sync_refresh());
+    connect_all();
+}
+
+/// A peer asked for a piece, or for the genesis of a ntwk this node offers. It's told only of pieces that a
+/// release in a packs ntwk it syncs names
 fn asked(conn: &str, ntwks: &[String], hash: &str, hops: u32) {
     if !rules_naming(hash.to_string()).iter().any(|n| ntwks.contains(n)) {
-        return send(conn, bytes(hash, &[]));
+        let genesis = match rules_genesis(hash.to_string()) {
+            Value::Option { value: Some(text), .. } => u8s(Some(&text)),
+            _ => Vec::new(),
+        };
+        // sent at once, so no longer than a piece: one that is has to be followed by hand
+        return send(conn, bytes(hash, if genesis.len() <= PIECE { &genesis } else { &[] }));
     }
     match read_piece(hash) {
         Some(data) => send(conn, bytes(hash, &data)),
@@ -504,9 +541,7 @@ fn remove(ntwk: String, pack: String, key: String, key_name: String) -> Value {
 fn follow(ntwk: String) -> Value {
     let r = ready().and_then(|_| rules_follow(ntwk));
     if r.is_ok() {
-        // offer it to whoever's connected, and reach any peer that isn't yet
-        act(sync_refresh());
-        connect_all();
+        followed();
     }
     unit(r)
 }
@@ -543,7 +578,7 @@ fn reached(ntwk: String, id: String, key: String) -> Value {
 #[export(name = "ntwk:packs/peers.setup")]
 fn setup(node: String, listen: String) -> Value {
     string((|| {
-        STATE.set(State { peers: Vec::new(), frames: BTreeMap::new(), seeking: Seeking::default(), kept: BTreeSet::new(), whole: BTreeMap::new(), trouble: None });
+        STATE.set(State { peers: Vec::new(), frames: BTreeMap::new(), seeking: Seeking::default(), offered: Offered::default(), kept: BTreeSet::new(), whole: BTreeMap::new(), trouble: None });
         register()?;
         let me = rules_setup(node, self_id())?;
         tcp_set_write_timeout(SEND_MS)?;
@@ -573,8 +608,12 @@ fn add_peer(address: String) -> Value {
 fn tick() -> Value {
     if ready().is_ok() {
         connect_all();
-        STATE.with_mut(|st| st.seeking.tick());
+        STATE.with_mut(|st| {
+            st.seeking.tick();
+            st.offered.tick();
+        });
         seek();
+        ask_what();
     }
     unit(Ok(()))
 }
@@ -655,13 +694,28 @@ fn on_data(conn: String, data: Vec<u8>) -> Value {
         match (f, ntwks) {
             (Frame::Ask { hash, hops }, Some(ntwks)) => asked(&conn, &ntwks, &hash, hops),
             (Frame::Bytes { hash, data }, Some(_)) => {
+                if let Some(genesis) = STATE.with_mut(|st| st.offered.answered(&conn, &hash, &data)) {
+                    if genesis && rules_join(data) {
+                        log(format!("packs-core: following {}, which names this node a member", hash));
+                        followed();
+                    }
+                    ask_what();
+                    continue;
+                }
                 let todo = STATE.with_mut(|st| st.seeking.answered(&conn, &hash, data));
                 do_all(todo);
                 seek();
             }
             (Frame::Ask { hash, hops }, None) => act(sync_receive(conn.clone(), ask(&hash, hops))),
             (Frame::Bytes { hash, data }, None) => act(sync_receive(conn.clone(), bytes(&hash, &data))),
-            (Frame::Other(raw), _) => act(sync_receive(conn.clone(), raw)),
+            (Frame::Other(raw), _) => {
+                act(sync_receive(conn.clone(), raw));
+                let new = rules_offered();
+                if !new.is_empty() && STATE.with(|st| st.frames.contains_key(&conn)) {
+                    STATE.with_mut(|st| st.offered.offered(&conn, new));
+                    ask_what();
+                }
+            }
         }
     }
     unit(Ok(()))

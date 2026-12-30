@@ -74,6 +74,8 @@ pack-registry get pack:counter:latest -o counter.wasm
 - Two tags at the same moment: a member accepts the one it has first. If that splits them, none may be final. Tag again:
   a tag that follows them all settles it.
 - Members are named when a packs ntwk is started, and don't change after. One without any has no tags.
+- A member can be anyone's node, on any machine: `me --node` there says its key. It takes up the packs ntwk that names it
+  from any peer that has it, without being told to `follow` it. Both have to run v0.1.1 or later.
 
 ### Under a keeper
 
@@ -109,7 +111,7 @@ node asks the one that's connected. Nodes prove their keys, but don't encrypt: d
 that doesn't.
 
 Your own nodes sync every packs ntwk with each other. Someone else's node has yours once it's told to `follow` its id,
-and yours has theirs in the same way. **Whoever can reach a node can have its packs ntwks**: they're there to be read.
+or if it's one of its members, and yours has theirs in the same way. **Whoever can reach a node can have its packs ntwks**: they're there to be read.
 
 ## For other actors
 
@@ -185,7 +187,7 @@ It works as in ntwk-tickets (see its README).
 Push a tag, `v` and Cargo.toml's version, which is also the one examples/keep.toml downloads (checked):
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 ```
 
 [release.yml](.github/workflows/release.yml) builds `nix build .#release`, the app's files with their `.sha256`s, runs

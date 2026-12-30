@@ -168,6 +168,10 @@ imports {
         release: func(ntwk: string, pack: string, version: string, kind: string, hash: string, pieces: list<string>, manifest: string, key-name: string) -> result<string, string>,
         tag: func(ntwk: string, pack: string, tag: string, version: string, key-name: string) -> result<string, string>,
         follow: func(ntwk: string) -> result<_, string>,
+        offered: func() -> list<string>,
+        syncs: func(ntwk: string) -> bool,
+        genesis: func(ntwk: string) -> option<list<u8>>,
+        join: func(genesis: list<u8>) -> bool,
         held: func(id: string) -> bool,
         noted: func(message: list<u8>) -> noted,
     }

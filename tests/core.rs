@@ -287,3 +287,99 @@ async fn a_node_that_stops_reading_holds_up_no_other() {
         assert_eq!(fetch(&b.app, "pack:counter@1.2.0").await.unwrap().1, b"one");
     }
 }
+
+/// Wait for a tag to be final at a node
+async fn until_final(app: &App, ntwk: &str, version: &str) {
+    for _ in 0..300 {
+        if app.tags(ntwk).await.unwrap().iter().any(|t| t.version == version && t.is_final) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{version} is never final: {:?}\n{}", app.tags(ntwk).await, app.status().await.unwrap());
+}
+
+/// The members of a packs ntwk are other people's nodes, and no one tells them to follow it: each has it as its
+/// genesis names it, whether that was there before they met or not, and a tag goes final. A node that isn't
+/// named is left alone
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_of_others_take_up_the_packs_ntwk_that_names_them() {
+    let keys: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mine, one, two, three, other) = tokio::join!(node(keys[0].path()), node(keys[1].path()), node(keys[2].path()), node(keys[3].path()), node(keys[4].path()));
+    let mut members = Vec::new();
+    for n in [&one, &two, &three] {
+        members.push(n.app.node_key(n.home.path()).await.unwrap());
+    }
+    // the first knows this node before there's anything to have, the others after. All of them are peers
+    mine.app.add_peer(one.app.listen()).await.unwrap();
+    let p = mine.app.start("ours", &members, 2).await.unwrap();
+    until(&mine.app, &p, 1).await;
+    for (a, b) in [(&mine, &two), (&three, &mine), (&mine, &other), (&one, &two), (&two, &three), (&other, &one)] {
+        a.app.add_peer(b.app.listen()).await.unwrap();
+    }
+    let data = wasm(PIECE + 1);
+    mine.app.publish(&p, "counter", "1", "actor", &data, "").await.unwrap();
+    until(&mine.app, &p, 2).await;
+    mine.app.tag(&p, "counter", "latest", "1").await.unwrap();
+    for n in [&mine, &one, &two, &three] {
+        until_final(&n.app, &p, "1").await;
+        assert!(fetch(&n.app, "pack:counter:latest").await.unwrap().1 == data);
+    }
+    assert!(other.app.ntwks().await.unwrap().is_empty(), "it names three, and this isn't one");
+
+    // one that starts again still has it, and one of the others can be away
+    one.app.runtime().stop(one.app.core().await.unwrap().0).await.unwrap();
+    drop(three);
+    mine.app.publish(&p, "counter", "2", "actor", &wasm(9), "").await.unwrap();
+    until(&mine.app, &p, 4).await;
+    mine.app.tag(&p, "counter", "latest", "2").await.unwrap();
+    for n in [&mine, &one, &two] {
+        until_final(&n.app, &p, "2").await;
+    }
+}
+
+/// A node may be offered a packs ntwk by one that hasn't got its genesis yet. It asks again
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_hears_of_it_from_a_node_that_is_still_getting_it() {
+    let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, between, member) = tokio::join!(node(mine.path()), node(mine.path()), node(theirs.path()));
+    let p = a.app.start("ours", &[member.app.node_key(member.home.path()).await.unwrap()], 1).await.unwrap();
+    until(&a.app, &p, 1).await;
+    member.app.add_peer(between.app.listen()).await.unwrap();
+    between.app.follow(&p).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(member.app.ntwks().await.unwrap().is_empty(), "no one has said what it is");
+    between.app.add_peer(a.app.listen()).await.unwrap();
+    until(&member.app, &p, 1).await;
+}
+
+/// What a peer says a packs ntwk is has to be its genesis: one that says it names a node, and isn't it, is dropped
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_genesis_that_isnt_the_one_offered_names_no_one() {
+    static LIE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let keys = tempfile::tempdir().unwrap();
+    let n = node(keys.path()).await;
+    let body = format!("kind packs\nname x\nnonce 0\nquorum 1\nmember ed25519:{}\n", n.app.node_key(n.home.path()).await.unwrap());
+    LIE.set(format!("evt 1\nauthor ed25519:{}\nbody {}\n{body}", n.app.key(), body.len()).into_bytes()).unwrap();
+    let (at, asked) = liar(&sha256(b"another"), |_| LIE.get().unwrap().clone()).await;
+    n.app.add_peer(&at).await.unwrap();
+    for _ in 0..100 {
+        if !asked.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(asked.lock().unwrap().values().collect::<Vec<_>>(), [&1], "asked what it is, once");
+    assert!(n.app.ntwks().await.unwrap().is_empty());
+    // the same words are a genesis that names it, by their own hash
+    let (at, _) = liar(&sha256(LIE.get().unwrap()), |_| LIE.get().unwrap().clone()).await;
+    n.app.add_peer(&at).await.unwrap();
+    for _ in 0..100 {
+        if n.app.ntwks().await.unwrap().iter().any(|p| p.id == sha256(LIE.get().unwrap())) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not taken up: {}", n.app.status().await.unwrap());
+}
