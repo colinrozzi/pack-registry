@@ -212,3 +212,18 @@ install something another way" (Colin, 2026-12-29).
 `tests/release.sh` runs the commands in examples/keep.toml.
 
 *Asked for in ticket t-33f6d6a5756e; that a release is the files that were tested, and how: decided in building, there.*
+
+## CI compiles each thing once
+
+What the tests need besides this repo's own host is a Nix derivation: the actors are the release's files, and the
+dependencies are `.#host-deps`. One job makes the files and tests them.
+
+**Why:** a derivation is kept by what it's made of, so any run finds it, on any branch or tag. GitHub's own cache is kept
+by branch, and as nothing runs on main, each pull request and each tag began without one. Two jobs each had a store of
+their own, and built the actors and ntwk's packages twice.
+
+**So:** `tools/ci-target.sh` fails if cargo compiles a dependency again, as that would only show as a slow run. CI
+doesn't run `build.sh`, which is for working here. A cache that's down or refuses makes a run slow, and warns, but
+doesn't fail it.
+
+*Compile each thing once: asked for in ticket t-980a69b23f45. How: decided in building, there.*

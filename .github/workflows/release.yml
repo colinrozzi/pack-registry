@@ -19,7 +19,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  files:
+  # One job, so that what Nix builds for the files is there for the tests. Whatever cache.colinrozzi.com has is
+  # downloaded; the tests' dependencies are .#host-deps.
+  test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -35,32 +37,20 @@ jobs:
           name: packs
           path: result/
           if-no-files-found: error
-
-  test:
-    needs: files
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/nix
-        with:
-          cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            app
-            bytes
-            core
-            rules
-      - uses: actions/download-artifact@v4
-        with:
-          name: packs
-          path: dist
-      - run: ./build.sh
-      - run: nix develop .#test -c cargo test --release
+      - name: The tests' shell
+        run: nix develop .#ci -c true
+      - name: Compile the host and its tests
+        run: nix develop .#ci -c tools/ci-target.sh
+      - run: nix develop .#ci -c cargo test --release
       - run: cd bytes && nix develop .. -c cargo test
       - name: The files, installed as examples/keep.toml says, under a keeper
-        run: nix develop .#test -c tests/release.sh dist
+        run: nix develop .#ci -c tests/release.sh result
+      # Not a failure: a run without the cache is right, only slow
+      - name: The cache answered
+        if: always()
+        run: |
+          refused=$(sudo journalctl -u nix-daemon -u determinate-nixd --no-pager | grep -c 'cache.colinrozzi.com.*HTTP error' || true)
+          [ "$refused" = 0 ] || echo "::warning::cache.colinrozzi.com refused Nix $refused times: what it has was compiled here"
 
   release:
     needs: test

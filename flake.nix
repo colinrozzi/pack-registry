@@ -61,6 +61,17 @@
             dontFixup = true;
           };
           wasms = ntwkPkgs.default;
+
+          # Cargo.toml or Cargo.lock without this package's version, which no dependency has a part in: a new
+          # version alone leaves host-deps as it is
+          unversioned = file: lib.replaceStrings
+            [ "name = \"pack-registry\"\nversion = \"${(lib.importTOML ./Cargo.toml).package.version}\"" ]
+            [ "name = \"pack-registry\"\nversion = \"0.0.0\"" ]
+            (lib.readFile file);
+          hostVendor = pkgs.rustPlatform.importCargoLock {
+            lockFileContents = unversioned ./Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
         in
         rec {
           # The app without its host, for another to run it (a keeper): its root, packs-app.wasm; the
@@ -75,6 +86,47 @@
               ${wasm "rules"}/packs_rules.wasm ${wasms}/ntwk-sync.wasm ${wasms}/ntwk-causal.wasm ${wasms}/ntwk-client.wasm \
               ${wasms}/ntwk-accepting.wasm ${wasms}/ntwk-quorum.wasm
           '';
+
+          # What the host and its tests depend on, compiled as `cargo test --release` does in the dev shell:
+          # target.tar.zst, and the config.toml with which cargo takes the same sources. It changes with
+          # Cargo.toml, Cargo.lock and ntwk's wasms, not with the code here. tools/ci-target.sh puts it in place
+          host-deps = pkgs.stdenv.mkDerivation {
+            name = "pack-registry-host-deps";
+            dontUnpack = true;
+            # as the dev shell's, so cargo finds nothing to do again there
+            nativeBuildInputs = with pkgs; [ cargo rustc lld pkg-config zstd ];
+            buildInputs = [ pkgs.openssl ] ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.libiconv;
+            NTWK_WASMS = "${wasms}";
+            cargoToml = unversioned ./Cargo.toml;
+            cargoLock = unversioned ./Cargo.lock;
+            passAsFile = [ "cargoToml" "cargoLock" ];
+            buildPhase = ''
+              runHook preBuild
+              # A build script can name a file that another crate made, by its path here, and cargo then looks
+              # whether that is still there: so target/ is made where it stays
+              export CARGO_HOME=$PWD/cargo-home CARGO_TARGET_DIR=$out/target
+              mkdir -p $CARGO_HOME src bytes/src
+              sed 's|^directory = .*|directory = "${hostVendor}"|' ${hostVendor}/.cargo/config.toml > $CARGO_HOME/config.toml
+              cp $cargoTomlPath Cargo.toml
+              cp $cargoLockPath Cargo.lock
+              cp ${./bytes/Cargo.toml} bytes/Cargo.toml
+              touch src/lib.rs bytes/src/lib.rs
+              echo 'fn main() {}' > src/main.rs
+              cargo test --release --no-run --offline --locked
+              # the empty crates standing in for this repo's own: only the dependencies stay
+              cargo clean --release --offline -p pack-registry -p packs-bytes
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              cp $CARGO_HOME/config.toml $out/
+              tar -C $out/target -c release | zstd -T0 -10 -o $out/target.tar.zst
+              find $out/target -type f -not -path "*/release/build/*/out/*" -delete
+              find $out/target -type d -empty -delete
+              runHook postInstall
+            '';
+            dontFixup = true;
+          };
 
           # What a release has (.github/workflows/release.yml): the app's files, each with its .sha256
           release = pkgs.runCommand "packs-release" { } ''
@@ -121,7 +173,7 @@
             '';
           } // more);
         in
-        {
+        rec {
           # what build.sh needs
           default = shell { };
 
@@ -130,6 +182,16 @@
             KEEPER = lib.getExe keeper.packages.${system}.default;
             PACKS_APP = "${self.packages.${system}.app}";
           };
+
+          # and what CI compiles with: tools/ci-target.sh puts the host's dependencies, compiled, in target/, and
+          # their sources, for cargo, in $CARGO_HOME
+          ci = test.overrideAttrs (old: {
+            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.zstd ];
+            HOST_DEPS = "${self.packages.${system}.host-deps}";
+            shellHook = old.shellHook + ''
+              export CARGO_HOME=$PWD/target/ci-cargo-home
+            '';
+          });
         });
     };
 }

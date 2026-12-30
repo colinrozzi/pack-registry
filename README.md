@@ -197,6 +197,17 @@ tools/local-deps.sh off
 
 It works as in ntwk-tickets (see its README).
 
+CI compiles each thing once. The actors are the release's files, and what the host and its tests depend on is a
+derivation, `.#host-deps`, so cargo compiles only this repo's host and tests there. Everything nix builds is downloaded
+from cache.colinrozzi.com if it has it: that's what the nixos box has built. **After a change to Cargo.toml, Cargo.lock
+or flake.lock**, build it there, or each run compiles the dependencies itself, some minutes more:
+
+```sh
+nix build --no-link .#release .#devShells.x86_64-linux.ci .#devShells.x86_64-linux.default
+```
+
+What CI runs, in a fresh checkout: `nix develop .#ci -c tools/ci-target.sh`, and then the tests, in that shell.
+
 ## Releasing
 
 Push a tag, `v` and Cargo.toml's version, which is also the one examples/keep.toml downloads (checked):
