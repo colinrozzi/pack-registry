@@ -1,6 +1,15 @@
 # For a keeper's list: what `pack-registry keep` does, in the same home, so only one of them runs at a
-# time. The package is this flake's: put it where this says with
-#   nix build <this repo>#app -o ~/.local/share/keeper/packages/packs
+# time. Its files are a release's, and need no Nix. Put them where `package` says, as the user the keeper runs
+# as (without sha256sum, `shasum -a 256`):
+#
+#   from=https://github.com/colinrozzi/pack-registry/releases/download/v0.1.0
+#   files='{packs-app.wasm,packs-core.wasm,ntwk-node.wasm,ntwk-node.toml}'
+#   mkdir -p ~/.local/share/keeper/packages/packs
+#   cd ~/.local/share/keeper/packages/packs
+#   curl -fL --fail-early --remote-name-all "$from/$files" "$from/$files.sha256" && sha256sum -c ./*.sha256
+#
+# or build them, in a clone of the repo: nix build .#app -o ~/.local/share/keeper/packages/packs
+# (a link, to remove before putting a release's there)
 
 [app.packs]
 # always the same, for another machine to reach through a tunnel (README: Another machine)
