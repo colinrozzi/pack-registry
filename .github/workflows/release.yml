@@ -45,6 +45,7 @@ jobs:
       - run: cd bytes && nix develop .. -c cargo test
       - name: The files, installed as examples/keep.toml says, under a keeper
         run: nix develop .#ci -c tests/release.sh result
+
   release:
     needs: test
     if: github.event_name == 'push' && github.ref_type == 'tag'
