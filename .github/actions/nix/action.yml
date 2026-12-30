@@ -1,0 +1,36 @@
+name: nix
+description: Nix, with cache.colinrozzi.com as a substituter (signed box-1, by the nixos box), when the password is given.
+inputs:
+  cache-password:
+    description: secrets.NIX_CACHE_PASSWORD; without it (a fork's pull request) only cache.nixos.org is used
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: The cache's password
+      shell: bash
+      env:
+        PASSWORD: ${{ inputs.cache-password }}
+      run: |
+        umask 077
+        if [ -n "$PASSWORD" ]; then
+          printf 'machine cache.colinrozzi.com\nlogin nix\npassword %s\n' "$PASSWORD" > "$RUNNER_TEMP/netrc"
+          echo 'extra-substituters = https://cache.colinrozzi.com' > "$RUNNER_TEMP/nix-cache.conf"
+        else
+          : > "$RUNNER_TEMP/nix-cache.conf"
+        fi
+        { echo 'NIX_CACHE_CONF<<EOF'; cat "$RUNNER_TEMP/nix-cache.conf"; echo EOF; } >> "$GITHUB_ENV"
+    - uses: DeterminateSystems/nix-installer-action@main
+      with:
+        extra-conf: |
+          extra-trusted-public-keys = box-1:+V6i0m3IAytWdHiS/R0o/Git7VMLZ28WCaxHj2jS6gA=
+          ${{ env.NIX_CACHE_CONF }}
+    # Determinate's daemon keeps its own netrc-file (for FlakeHub), whatever extra-conf says: add the cache's to it.
+    - name: The cache's password, for the daemon
+      if: inputs.cache-password != ''
+      shell: bash
+      run: |
+        f=$(nix config show netrc-file)
+        sudo sh -c "cat '$RUNNER_TEMP/netrc' >> '$f'"
+        rm "$RUNNER_TEMP/netrc"
+        echo "the cache: $(sudo curl -s -o /dev/null -w '%{http_code}' --netrc-file "$f" https://cache.colinrozzi.com/nix-cache-info)"
