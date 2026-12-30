@@ -54,8 +54,9 @@
 // of it syncs as mine.
 //
 // A packs ntwk is to be read, so it syncs, whole and under its id, with whoever asks: two nodes that both
-// have it, or follow it, sync it. A node takes up all that my other nodes have, and of anyone else's only
-// what it was told to follow.
+// have it, or follow it, sync it. A node takes up all that my other nodes have, and of anyone else's what it was
+// told to follow, and the ones that name it: a genesis that has this node as a member is the reason to have it.
+// What a ntwk is that a peer offers, the peer is asked: its genesis, which goes by its hash, that's its id.
 //
 // Ids, keys and hashes are named with their algorithm in events and by the node. The protocol wants bare
 // hex, and callers are given it: they're 64 hex in all of these exports.
@@ -276,6 +277,14 @@ exports {
     ntwk:packs/rules.tag: func(ntwk: string, pack: string, tag: string, version: string, key-name: string) -> result<string, string>,
     // sync a packs ntwk from whoever has it
     ntwk:packs/rules.follow: func(ntwk: string) -> result<_, string>,
+    // The ntwks peers have offered since this was last asked, that this node neither has nor follows; whether that's
+    // still so of one; and, as a peer would ask, the text of the genesis of one it does sync, if it's here
+    ntwk:packs/rules.offered: func() -> list<string>,
+    ntwk:packs/rules.syncs: func(ntwk: string) -> bool,
+    ntwk:packs/rules.genesis: func(ntwk: string) -> option<list<u8>>,
+    // Told the text of a ntwk's genesis (whose hash is right): if it's a packs ntwk's, and this node is one of its
+    // members, follow it. Answers whether it is
+    ntwk:packs/rules.join: func(genesis: list<u8>) -> bool,
     // whether a peer has shown it holds this event: asks for it to be noted when one does
     ntwk:packs/rules.held: func(id: string) -> bool,
     // a watch notification arrived

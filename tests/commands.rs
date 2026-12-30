@@ -290,3 +290,26 @@ async fn a_pack_is_got_by_its_tag_once_two_of_three_nodes_took_it() {
     }
     panic!("never final: {}", me.ok(&["ls"]).await);
 }
+
+/// The first real quorum: three machines, each someone else's, with a keeper that runs the app and nothing more, are
+/// the members of a packs ntwk made on a fourth. No one tells them to follow it, and a tag in it is final
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_is_final_at_nodes_of_others_each_under_a_keeper() {
+    let w = World::new();
+    let mac = w.on("mac");
+    let theirs = [("one", "a"), ("two", "b"), ("three", "c")].map(|(machine, keys)| Someone { keys, ..w.on(machine) });
+    std::fs::create_dir_all(mac.at("peers/packs")).unwrap();
+    let (mut up, mut new) = (Vec::new(), vec!["new".to_string(), "ours".to_string()]);
+    for n in &theirs {
+        let sync = ntwk_syncer::free_address().unwrap();
+        up.push(n.keeper(&sync).await);
+        std::fs::write(mac.at("peers/packs").join(n.machine), sync).unwrap();
+        new.extend(["--member".to_string(), n.ok(&["me", "--node"]).await]);
+    }
+    up.push(mac.keeper(&ntwk_syncer::free_address().unwrap()).await);
+    mac.ok(&new.iter().map(|x| x.as_str()).collect::<Vec<_>>()).await;
+    let file = w.file("counter.wasm", &wasm());
+    mac.ok(&["publish", &file, "--name", "counter", "--version", "1"]).await;
+    let t = mac.json(&["tag", "counter", "latest", "1"]).await;
+    assert_eq!((text(&t["version"]), &t["final"]), ("1", &Value::Bool(true)));
+}

@@ -50,6 +50,8 @@ fn node_events(ids: Vec<String>) -> Value;
 fn node_watch(watcher: String, sms: Value, since: Value) -> Result<String, String>;
 #[import(module = "ntwk:client/identity", name = "vouch")]
 fn node_vouch(person: String) -> Result<Vec<u8>, String>;
+#[import(module = "ntwk:client/identity", name = "node-key")]
+fn identity_key() -> Value;
 #[import(module = "ntwk:accepting/output", name = "accept")]
 fn write_accepts(input: String, rules: String, events: Value) -> Result<String, String>;
 #[import(module = "ntwk:accepting/output", name = "id")]
@@ -392,6 +394,10 @@ impl Packs {
 struct State {
     /// my key: my nodes know each other by it, whoever signs
     me: String,
+    /// this node's own, by which a packs ntwk names it a member
+    node: String,
+    /// what peers have offered that isn't synced here, until it's asked for
+    offered: Vec<String>,
     /// by id. One whose genesis isn't here yet too: its events may be stored before it, and wait
     ntwks: BTreeMap<String, Packs>,
     /// this node has its key, to sign what counts with
@@ -700,7 +706,9 @@ fn setup(node: String, watcher: String) -> Value {
                 false
             }
         };
-        STATE.set(State { me: me.clone(), ntwks: BTreeMap::new(), produces, outputs: BTreeMap::new(), consensus: BTreeSet::new(), members: BTreeMap::new(), asked: BTreeMap::new() });
+        // none, if its key is gone: then no packs ntwk names it
+        let node = ok(identity_key()).map(|k| bare(ED25519, &text(field(&k, "key"))).to_string()).unwrap_or_default();
+        STATE.set(State { me: me.clone(), node, offered: Vec::new(), ntwks: BTreeMap::new(), produces, outputs: BTreeMap::new(), consensus: BTreeSet::new(), members: BTreeMap::new(), asked: BTreeMap::new() });
         // every event from the first, and the ones still to come
         let every = Value::Option { inner_type: ValueType::List(Box::new(ValueType::String)), value: None };
         let since = Value::Option { inner_type: ValueType::U64, value: Some(Box::new(Value::U64(0))) };
@@ -955,6 +963,39 @@ fn want(ntwk: &str) {
     STATE.with_mut(|st| st.ntwks.entry(ntwk.to_string()).or_insert_with(|| Packs::new(ntwk)).wanted = true);
 }
 
+#[export(name = "ntwk:packs/rules.offered")]
+fn offered() -> Vec<String> {
+    if !STATE.is_set() {
+        return Vec::new();
+    }
+    STATE.with_mut(|st| core::mem::take(&mut st.offered))
+}
+
+#[export(name = "ntwk:packs/rules.syncs")]
+fn syncs(ntwk: String) -> bool {
+    STATE.is_set() && STATE.with(|st| synced(st).contains(&ntwk))
+}
+
+#[export(name = "ntwk:packs/rules.genesis")]
+fn genesis(ntwk: String) -> Value {
+    let here = STATE.is_set() && STATE.with(|st| synced(st).contains(&ntwk) && st.ntwks.get(&ntwk).is_some_and(|p| p.ids.contains(&ntwk)));
+    let files = if here { ok(node_files(named([ntwk]))).ok() } else { None };
+    // after its signature
+    let text = files.as_ref().and_then(|f| items(f).first()).and_then(|f| as_bytes(field(f, "file")).get(64..).map(|t| t.to_vec()));
+    let bytes = |t: Vec<u8>| Box::new(Value::List { elem_type: ValueType::U8, items: t.into_iter().map(Value::U8).collect() });
+    Value::Option { inner_type: ValueType::List(Box::new(ValueType::U8)), value: text.map(bytes) }
+}
+
+#[export(name = "ntwk:packs/rules.join")]
+fn join(genesis: Vec<u8>) -> bool {
+    let Some(e) = ok(read_event(genesis)).ok().filter(|_| STATE.is_set()).map(|e| read(&e)) else { return false };
+    let named = matches!(&e.says, Says::Packs { quorum: Some(m), .. } if e.id == e.ntwk && STATE.with(|st| m.keys.contains(&st.node)));
+    if named {
+        want(&e.id);
+    }
+    named
+}
+
 #[export(name = "ntwk:packs/rules.held")]
 fn held(id: String) -> bool {
     STATE.is_set() && STATE.with_mut(|st| *st.asked.entry(id).or_insert(false))
@@ -1163,15 +1204,17 @@ fn app_knows(_key: String) -> bool {
     STATE.is_set()
 }
 
+/// What this node syncs, with anyone: the packs ntwks here or followed, and their members' accepting ntwks
+fn synced(st: &State) -> BTreeSet<&String> {
+    st.ntwks.values().filter(|p| p.here() || p.wanted).flat_map(|p| p.outputs.iter().chain([&p.id])).collect()
+}
+
 #[export(name = "ntwk:sync/app.offer")]
 fn app_offer(_key: String) -> Vec<String> {
     if !STATE.is_set() {
         return Vec::new();
     }
-    STATE.with(|st| {
-        let all: BTreeSet<&String> = st.ntwks.values().filter(|p| p.here() || p.wanted).flat_map(|p| p.outputs.iter().chain([&p.id])).collect();
-        all.into_iter().cloned().collect()
-    })
+    STATE.with(|st| synced(st).into_iter().cloned().collect())
 }
 
 #[export(name = "ntwk:sync/app.take-up")]
@@ -1181,6 +1224,9 @@ fn app_take_up(key: String, scope: String) -> bool {
     let mine = is_hex(&scope) && !key.is_empty() && key == my_key();
     if mine {
         want(&scope);
+    } else if is_hex(&scope) && STATE.is_set() {
+        // someone else's may name this node: the packs core asks them what it is
+        STATE.with_mut(|st| st.offered.push(scope));
     }
     mine
 }

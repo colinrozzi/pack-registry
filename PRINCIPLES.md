@@ -131,7 +131,7 @@ knows what they sync, and goes through the same tunnel. Everything else a fetch 
 ## A packs ntwk syncs with whoever asks for it
 
 Two nodes that both have it, or follow it, sync it, whoever's they are. A node takes up everything my other nodes
-have, and of anyone else's only what it was told to `follow`, by its id.
+have, and of anyone else's what it was told to `follow`, by its id, and what names it a member (below).
 
 **Why:** it's there to be read, and nothing yet needs one that isn't. A chat's nodes ask who's a member because what's
 said there is for its members.
@@ -140,6 +140,27 @@ said there is for its members.
 have your packs ntwks, and send events of them, which count or don't by the rules. A private one would need a policy.
 
 *Decided in building, ticket t-4d75aa, from "be permissive by default" (Colin, 2026-12-27).*
+
+## A member holds the packs ntwk that names it
+
+A node that a packs ntwk's genesis names as a member takes it up from any peer that offers it. No one tells it to.
+
+**Why:** being named is the reason to have it. Members can be other people's nodes, on machines where nothing can tell
+them to `follow` one, and a tag isn't final until they have it.
+
+*Asked for in ticket t-57d8e238b168.*
+
+Decided in building, there:
+
+- **The member asks.** A peer offers its packs ntwks by their ids, which don't say who's named, and proves its person's
+  key, not its node's. So a node asks for the genesis of each one it's offered and hasn't got, and reads it.
+- **It asks with `ask` and `bytes`.** A ntwk's id is its genesis's hash, so a genesis goes by its hash as a piece does, and
+  what comes is checked the same way. A node from before this answers that it hasn't got it, where a new message would
+  have made it hang up.
+- **It's asked again if a peer can't say**, one ntwk a tick for each peer, as that one may still be getting it.
+- **Anyone can have a node take up a packs ntwk, by naming it.** That's permissive, as the rest is. If it's abused, a
+  node could be told whose to take.
+- **There's no list of what to follow in the app's setup.** It would say again what the genesis says already.
 
 ## Every node writes what the rules accept
 

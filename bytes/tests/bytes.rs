@@ -1,6 +1,6 @@
 //! Finding pieces among peers that don't have them, send something else, go, or never answer
 
-use packs_bytes::{ask, bytes, sha256, Do, Frame, Frames, Seeking, PIECE};
+use packs_bytes::{ask, bytes, sha256, Do, Frame, Frames, Offered, Seeking, PIECE};
 
 fn peers(all: &[&str]) -> impl Fn(&str) -> Vec<String> {
     let all: Vec<String> = all.iter().map(|x| x.to_string()).collect();
@@ -171,4 +171,29 @@ fn nodes_that_want_the_same_at_once_do_not_wait_for_each_other() {
     }
     // two that know each other, and one that has it
     assert_eq!(ring(3, Some(2), |i| (0..3).filter(|p| *p != i).collect()), [true; 3]);
+}
+
+#[test]
+fn a_peer_is_asked_what_it_offers_one_at_a_time_and_again_if_it_couldnt_say() {
+    let (x, y) = (sha256(b"x"), sha256(b"y"));
+    let mut o = Offered::default();
+    o.offered("a", vec![x.clone(), y.clone()]);
+    assert_eq!(o.free(), ["a"]);
+    let first = o.next("a").unwrap();
+    o.asking("a", first);
+    assert!(o.free().is_empty(), "one at a time");
+    assert_eq!((o.answered("b", &x, b"x"), o.answered("a", &y, b"y")), (None, None), "not asked");
+    assert_eq!(o.answered("a", &x, b""), Some(false));
+    assert_eq!(o.next("a"), Some(y.clone()));
+    o.asking("a", y.clone());
+    assert_eq!(o.answered("a", &y, b"not y"), Some(false));
+    o.tick();
+    assert_eq!((o.next("a"), o.next("a")), (Some(x.clone()), None), "one that lied isn't asked again");
+    o.asking("a", x.clone());
+    assert_eq!(o.answered("a", &x, b"x"), Some(true));
+    o.tick();
+    assert!(o.free().is_empty());
+    o.offered("a", vec![x]);
+    o.closed("a");
+    assert!(o.free().is_empty());
 }

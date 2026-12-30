@@ -1,6 +1,6 @@
 [package]
 name = "pack-registry"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Packs, distributed as a ntwk: releases synced like any ntwk, bytes fetched by hash"
 
