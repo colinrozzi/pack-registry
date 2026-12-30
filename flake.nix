@@ -76,6 +76,13 @@
               ${wasms}/ntwk-accepting.wasm ${wasms}/ntwk-quorum.wasm
           '';
 
+          # What a release has (.github/workflows/release.yml): the app's files, each with its .sha256
+          release = pkgs.runCommand "packs-release" { } ''
+            install -Dm644 -t $out ${app}/*
+            cd $out
+            for f in *; do sha256sum $f > $f.sha256; done
+          '';
+
           default =
             if mismatch != "" then throw mismatch else
             pkgs.rustPlatform.buildRustPackage {

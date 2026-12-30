@@ -159,3 +159,16 @@ starts a child again from the same bytes. `setup`, whose children the host has b
 keeper resolves `pack:` names itself.
 
 *Colin, 2026-12-28 (ticket t-ba9a91b67b52). That the app keeps the bytes: decided in building, there.*
+
+## Running it needs no Nix
+
+What a keeper needs before pack-registry can give it anything, the app's four files, is on a GitHub release, each with
+its sha256. Building them takes Nix, in CI or here.
+
+**Why:** they're the one thing that can't come from pack-registry itself. "I love nix but it might be good to force us to
+install something another way" (Colin, 2026-12-29).
+
+**So:** instructions for running it work without Nix, and a release has only files that were tested as installed that way:
+`tests/release.sh` runs the commands in examples/keep.toml.
+
+*Asked for in ticket t-33f6d6a5756e; that a release is the files that were tested, and how: decided in building, there.*

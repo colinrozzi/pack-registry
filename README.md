@@ -77,17 +77,17 @@ pack-registry get pack:counter:latest -o counter.wasm
 
 ### Under a keeper
 
-`nix build .#app` has the app without its host, for a keeper to run: `packs-app.wasm`, the root; the
-packages it spawns; and `ntwk-node.toml`. In a keeper it does what `pack-registry keep` does, in the same home, so only
-one of them runs at a time. To add it to a machine's:
+A keeper runs the app without its host, from four files: `packs-app.wasm`, the root; `ntwk-node.wasm` and
+`packs-core.wasm`, the packages it spawns; and `ntwk-node.toml`. They're what can't come from pack-registry itself, so
+each [release](https://github.com/colinrozzi/pack-registry/releases) has them, with a `.sha256` each: no Nix.
+In a keeper it does what `pack-registry keep` does, in the same home, so only one of them runs at a time.
 
-```sh
-nix build .#app -o ~/.local/share/keeper/packages/packs
-cat examples/keep.toml >> ~/.config/keeper/keep.toml      # and read it
-```
+[examples/keep.toml](examples/keep.toml) starts with the commands that get them, and the rest of it is for the
+keeper's list, `~/.config/keeper/keep.toml`. Add it, and start the keeper again, as it reads its list once. To build the
+files instead: `nix build .#app -o ~/.local/share/keeper/packages/packs`.
 
-and start the keeper again, as it reads its list once. One keeper has one `ntwk-node`, so its apps have to be built
-with the same ntwk (their flake.locks): it refuses a list with two.
+One keeper has one `ntwk-node`, so its apps have to be built with the same ntwk (their flake.locks): it refuses a list
+with two.
 
 A host needn't have the app's packages by name. Whoever spawns `packs-app` can find the wasms of `ntwk-node` and
 `packs-core` itself, and give them to `ntwk:packs/app.setup-from`, after `setup`'s arguments. Its grant of `runtime` is
@@ -146,7 +146,8 @@ core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-caus
 src/     the host: runtime.rs (the runtime and the root), lib.rs (App: running it, calling the core),
          main.rs (keep), oneshot.rs (the commands), names.rs
 tests/   rules.rs, what counts and what's final, in several orders; core.rs, apps syncing, and peers that lie;
-         commands.rs, the binary's commands, two keepers, and three nodes that are a quorum; app.rs, the app from its wasms
+         commands.rs, the binary's commands, two keepers, and three nodes that are a quorum; app.rs, the app from its wasms;
+         release.sh, a release's files, got as examples/keep.toml says, under a keeper
 ```
 
 The events' bodies, and which of them count, are in [rules/rules.pact](rules/rules.pact); how bytes travel is in
@@ -178,6 +179,22 @@ tools/local-deps.sh off
 ```
 
 It works as in ntwk-tickets (see its README).
+
+## Releasing
+
+Push a tag, `v` and Cargo.toml's version, which is also the one examples/keep.toml downloads (checked):
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+[release.yml](.github/workflows/release.yml) builds `nix build .#release`, the app's files with their `.sha256`s, runs
+the tests, has a keeper run those very files, installed as examples/keep.toml says, and if all of that went well makes
+the release. A pull request does all but the release. The last of the tests, here:
+
+```sh
+nix build .#release && nix develop .#test -c tests/release.sh result
+```
 
 ## Not yet
 
