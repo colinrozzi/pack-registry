@@ -3,17 +3,19 @@
 //
 //   packs-app
 //     ├── ntwk-node       (ntwk's node/manifest.toml)
-//     └── packs-core    (core/manifest.toml): given the node
+//     ├── packs-core      (core/manifest.toml): given the node
+//     └── packs-gateway   (gateway/manifest.toml): given the core. Only if it's told where to serve
 //
 // It monitors each child. When one ends, it starts it again, and what depends on it after it: a new
 // node means a new core. If it can't, or has too often, it panics: without one of them it isn't the
-// app, and whoever keeps it up can start it afresh. It passes its host's peer calls to whichever
+// app, and whoever keeps it up can start it afresh. But the gateway answers strangers, so it goes on without that, if it
+// ends too often. It passes its host's peer calls to whichever
 // core is running.
 //
 // Any Theater host can run it (pack-registry, src/runtime.rs, or a keeper): it needs the handlers
 // self, rpc, message-server, random, timer, lifecycle, runtime (its children: the built-in packages
-// ntwk-node and packs-core, or wasms it's given, which a built_in_only grant refuses), filesystem
-// (its files), keys (ntwk-me, ntwk-node-*) and tcp (listening where it syncs); one call of setup,
+// ntwk-node, packs-core and packs-gateway, or wasms it's given, which a built_in_only grant refuses), filesystem
+// (its files), keys (ntwk-me, ntwk-node-*) and tcp (listening where it syncs, and serves); one call of setup,
 // whose arguments are text, or of setup-from, which takes the children's wasms too; and then
 // ntwk:packs/peers' add-peer, for each other core it hears of, and tick, every few seconds.
 
@@ -74,7 +76,10 @@ exports {
     // (ntwk-runner, ...; "": none); and the manifest its node runs with (ntwk-host's NODE_MANIFEST).
     // Answers the core's id
     ntwk:packs/app.setup: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string) -> result<string, string>,
-    // the same for a host that has no ntwk-node or packs-core built in: with the wasm of each, which it's
+    // the same, and with where to serve what's released, read-only and to anyone, over HTTP (gateway/gateway.pact): an
+    // address. "": nowhere, as with setup
+    ntwk:packs/app.setup-with-gateway: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string, serve: string) -> result<string, string>,
+    // setup for a host that has no ntwk-node or packs-core built in: with the wasm of each, which it's
     // started again from too. Whoever calls has found them (by their pack: names, say)
     ntwk:packs/app.setup-from: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string, node-wasm: list<u8>, core-wasm: list<u8>) -> result<string, string>,
     // the core running now (a restart makes a new one)

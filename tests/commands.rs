@@ -90,6 +90,11 @@ impl Someone<'_> {
 
     /// A keeper with examples/keep.toml, but for where things are, that syncs here
     async fn keeper(&self, sync: &str) -> Kill {
+        self.keeper_with(sync, None).await
+    }
+
+    /// The same, and with the address of a gateway its list is changed as its comment on that says
+    async fn keeper_with(&self, sync: &str, gateway: Option<&str>) -> Kill {
         let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("no ${name}: run the tests in nix develop .#test"));
         let mut list = include_str!("../examples/keep.toml").to_string();
         for (from, to) in [
@@ -99,6 +104,15 @@ impl Someone<'_> {
         ] {
             assert_eq!(list.matches(from).count(), 1, "{from}");
             list = list.replace(from, &to);
+        }
+        if let Some(gateway) = gateway {
+            let said: Vec<String> = list.lines().filter_map(|l| l.strip_prefix("#  ")).filter(|l| !l.starts_with(' ')).map(str::to_string).collect();
+            assert_eq!(said.len(), 4, "{said:?}");
+            for line in said {
+                let key = line.split_inclusive('=').next().unwrap();
+                let old = list.lines().find(|l| l.starts_with(key)).unwrap_or_else(|| panic!("no {key}")).to_string();
+                list = list.replace(&format!("\n{old}\n"), &format!("\n{}\n", line.replace("127.0.0.1:7951", gateway)));
+            }
         }
         assert!(!list.lines().any(|l| !l.starts_with('#') && l.contains('~')), "nothing of yours: {list}");
         std::fs::create_dir_all(self.at("")).unwrap();
@@ -316,4 +330,127 @@ async fn a_tag_is_final_at_nodes_of_others_each_under_a_keeper() {
     mac.ok(&["publish", &file, "--name", "counter", "--version", "1"]).await;
     let t = mac.json(&["tag", "counter", "latest", "1"]).await;
     assert_eq!((text(&t["version"]), &t["final"]), ("1", &Value::Bool(true)));
+}
+
+/// What a gateway answers curl: the status, the headers and the body
+async fn curl(more: &[&str], gateway: &str, path: &str) -> (u32, String, Vec<u8>) {
+    let mut c = Command::new("curl");
+    c.args(["-sS", "-i", "--max-time", "60"]).args(more).arg(format!("http://{gateway}{path}"));
+    let o = tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap();
+    assert!(o.status.success(), "{path}: {o:?}");
+    let end = o.stdout.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("{path}: no headers: {o:?}"));
+    let head = String::from_utf8(o.stdout[..end].to_vec()).unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), head, o.stdout[end + 4..].to_vec())
+}
+
+/// Whoever has no node, with curl: a keeper's list names an address, and the app serves what's released there,
+/// whichever node has its bytes. It's read-only, and a pack is what its sha256 says
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anyone_reads_over_http_under_a_keeper_whose_list_says_where() {
+    let w = World::new();
+    let (mac, there) = (w.on("mac"), w.on("box"));
+    let [near, far, gateway] = [(); 3].map(|_| ntwk_syncer::free_address().unwrap());
+    std::fs::create_dir_all(mac.at("peers/packs")).unwrap();
+    std::fs::write(mac.at("peers/packs/box"), format!("{far}\n")).unwrap();
+    let (m, _b) = tokio::join!(mac.keeper(&near), there.keeper_with(&far, Some(&gateway)));
+    let get = |path: &'static str| curl(&[], &gateway, path);
+    let index = || async {
+        let (status, head, body) = get("/index.json").await;
+        assert!(status == 200 && head.contains("Content-Type: application/json"), "{head}");
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    assert_eq!(index().await, serde_json::json!({ "ntwks": [] }));
+    assert_eq!(get("/pack/counter@1.2.0").await.0, 404, "nothing is here");
+
+    // a tag in ours is final once the box has it
+    let member = there.ok(&["me", "--node"]).await;
+    let ours = mac.json(&["new", "ours", "--member", &member]).await;
+    let file = w.file("counter.wasm", &wasm());
+    let one = mac.json(&["publish", &file, "--name", "counter", "--version", "1.2.0", "--description", "it \"counts\""]).await;
+    let small = w.file("list.wisp", b"(define (list . x) x)\n");
+    let two = mac.json(&["publish", &small, "--name", "list", "--version", "2+b"]).await;
+    mac.ok(&["tag", "counter", "latest", "1.2.0"]).await;
+    let mut i = Value::Null;
+    for _ in 0..100 {
+        i = index().await;
+        if i["ntwks"][0]["packs"].as_array().is_some_and(|p| p.len() == 2 && p[0]["tags"][0]["final"] == true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        i,
+        serde_json::json!({ "ntwks": [{ "id": ours["id"], "name": "ours", "packs": [
+            { "name": "counter", "versions": [{ "version": "1.2.0", "kind": "actor", "sha256": one["hash"], "time": one["time"], "description": "it \"counts\"", "clashes": false }],
+              "tags": [{ "tag": "latest", "version": "1.2.0", "sha256": one["hash"], "final": true }] },
+            { "name": "list", "versions": [{ "version": "2+b", "kind": "module", "sha256": two["hash"], "time": two["time"], "description": "", "clashes": false }], "tags": [] },
+        ] }] })
+    );
+
+    // by each of its names, at once. The bytes are on the mac until the first of these
+    assert!(there.at("packs/bytes").read_dir().map_or(true, |mut d| d.next().is_none()), "the box has none of it yet");
+    let sha = text(&one["hash"]);
+    let by_hash = format!("/pack/sha256:{sha}");
+    let (none, http10): (&[&str], &[&str]) = (&[], &["--http1.0"]);
+    let names = [(none, "/pack/counter@1.2.0"), (none, "/pack/counter:latest"), (none, by_hash.as_str()), (none, "/pack/counter%401.2.0?in=ours"), (http10, "/pack/counter@1.2.0")];
+    let all = names.map(|(more, path)| {
+        let (gateway, path) = (gateway.clone(), path.to_string());
+        tokio::spawn(async move { (curl(more, &gateway, &path).await, path) })
+    });
+    for got in all {
+        let ((status, head, body), path) = got.await.unwrap();
+        assert!(status == 200 && head.contains(&format!("X-Sha256: {sha}")), "{path}: {head}");
+        assert!(body == wasm(), "{path}: the same bytes");
+    }
+    assert_eq!(get("/pack/list@2+b").await.2, b"(define (list . x) x)\n");
+    let (status, head, body) = curl(&["--head"], &gateway, "/pack/counter@1.2.0").await;
+    assert!(status == 200 && head.contains(&format!("X-Sha256: {sha}")) && body.is_empty(), "{head}");
+
+    // README's way in CI, as it's written, but for where from and which bytes
+    let script = include_str!("../README.md").split("\n### Getting a pack in CI\n").nth(1).unwrap().split("```").nth(1).unwrap().strip_prefix("sh\n").unwrap();
+    let pinned = script.lines().find_map(|l| l.strip_prefix("sha256=")).unwrap();
+    std::fs::create_dir_all(w.at("ci")).unwrap();
+    let run = |sha: &str| {
+        let script = script.replace("https://packs.colinrozzi.com", &format!("http://{gateway}")).replace(pinned, sha);
+        Command::new("sh").args(["-euc", &script]).current_dir(w.at("ci")).output().unwrap()
+    };
+    let o = run(sha);
+    assert!(o.status.success() && std::fs::read(w.at("ci/counter.wasm")).unwrap() == wasm(), "{o:?}");
+    assert!(!run(&"0".repeat(64)).status.success(), "other bytes than were pinned");
+
+    // it only reads, and only what's here
+    assert_eq!(curl(&["-X", "POST", "-d", "x"], &gateway, "/index.json").await.0, 405);
+    assert_eq!(curl(&["-H", &format!("X-Long: {}", "x".repeat(20_000))], &gateway, "/index.json").await.0, 431);
+    for nothing in ["/", "/pack/", "/pack/counter", "/pack/counter@9", "/pack/counter:stable", "/pack/counter@1.2.0?in=theirs", "/pack/sha256:00", "/pack/../index.json", "/pack/%zz"] {
+        assert_eq!(curl(&["--path-as-is"], &gateway, nothing).await.0, 404, "{nothing}");
+    }
+
+    // a second packs ntwk, where a tag can't be final, as two of its three members don't exist
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let theirs = mac.json(&["new", "theirs", "--member", &member, "--member", &a, "--member", &b]).await;
+    let later = w.file("later.wasm", &wasm().into_iter().chain([1]).collect::<Vec<u8>>());
+    let three = mac.json(&["publish", &later, "--in", "theirs", "--name", "counter", "--version", "3"]).await;
+    let mut c = mac.command(&["tag", "counter", "latest", "3", "--in", "theirs", "--timeout", "10"]);
+    let o = tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap();
+    assert_eq!(o.status.code(), Some(124), "{o:?}");
+    let i = index().await;
+    let packs = i["ntwks"].as_array().unwrap().iter().find(|n| n["id"] == theirs["id"]).unwrap();
+    assert_eq!(packs["packs"][0]["tags"], serde_json::json!([{ "tag": "latest", "version": "3", "sha256": three["hash"], "final": false }]));
+    assert_eq!(get("/pack/counter:latest?in=theirs").await.0, 404);
+    assert_eq!(get("/pack/counter:latest?in=ours").await.0, 200);
+    // now a name has to say which it's in, and a hash doesn't
+    assert_eq!(get("/pack/counter@1.2.0").await.0, 400);
+    assert_eq!(curl(&[], &gateway, &by_hash).await.0, 200);
+
+    // released, but on no node that's up: another time it may be
+    drop(m);
+    let mut last = 0;
+    for _ in 0..100 {
+        last = get("/pack/counter@3?in=theirs").await.0;
+        if last == 503 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(last, 503);
 }

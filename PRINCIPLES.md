@@ -160,6 +160,47 @@ have your packs ntwks, and send events of them, which count or don't by the rule
 
 *Decided in building, ticket t-4d75aa, from "be permissive by default" (Colin, 2026-12-27).*
 
+## Anyone can read over HTTP
+
+An app that's told an address serves what its node has there, to whoever asks: the index, and packs' bytes. There's no
+password, and nothing that writes.
+
+**Why:** "Public!" (Colin, 2026-12-30, asked whether reads are public or behind a password). A CI runner, or curl, can
+have a pack without running a node.
+
+**So:** every packs ntwk that such a node has can be read by the whole internet, not only by who reaches a node.
+
+*That reads are public: Colin, 2026-12-30 (ticket t-ce2841d534be).*
+
+Decided in building, there:
+
+- **It isn't trusted.** A client checks the bytes against a sha256 it pinned. An answer says the sha256, but that's the
+  server's word, as the index is, so the README's way for CI pins one.
+- **Its names are `pack:` names**, after `/pack/`, and mean what they mean everywhere: a tag that isn't final is 404.
+- **It fetches what its node hasn't got**, as `get` does. Else it could serve only what was released on its own machine.
+  That a release's bytes are nowhere now is 503, not 404, as clients try that again.
+- **Off unless the list says where**, by calling `setup-with-gateway` instead of `setup`: a list from before is as it was.
+
+## HTTP is answered by an actor of its own
+
+`packs-gateway` runs beside the node and the core. The app spawns it, only when it's told where to serve, and gives it the
+core's id. It ends with the app.
+
+**Why:** what reads requests from the internet mustn't be able to sign or write.
+
+*Colin, 2026-12-30 (ticket t-ce2841d534be).*
+
+Decided in building, there:
+
+- **Least privilege.** It may listen on the one address, call other actors, and have a timer. It has no keys, no files, and
+  nowhere to connect to.
+- **It can ask five things of the core**: `ntwks`, `releases`, `tags`, `fetch` and `piece`. A Theater manifest can't say
+  that: it has who may call an actor, not what they may call. So it's in how the actor is composed. Only `packs-reads`
+  imports Theater's `rpc`, with those five names written in it, and the package that reads requests imports
+  `packs-reads`. Each has a memory of its own. If Theater gets a word for it, the manifest should say it too.
+- **A gateway that ends doesn't take the app down.** The app gives up when its node or its core ends too often, but what
+  ends the gateway can be a stranger's doing. It's started again five times, and then the app goes on without it.
+
 ## A member holds the packs ntwk that names it
 
 A node that a packs ntwk's genesis names as a member takes it up from any peer that offers it. No one tells it to.
@@ -202,7 +243,7 @@ keeper resolves `pack:` names itself.
 
 ## Running it needs no Nix
 
-What a keeper needs before pack-registry can give it anything, the app's four files, is on a GitHub release, each with
+What a keeper needs before pack-registry can give it anything, the app's files, is on a GitHub release, each with
 its sha256. Building them takes Nix, in CI or here.
 
 **Why:** they're the one thing that can't come from pack-registry itself. "I love nix but it might be good to force us to

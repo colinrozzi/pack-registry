@@ -36,13 +36,13 @@
     {
       packages = eachSystem (pkgs: ntwkPkgs: _:
         let
-          # One of the actors, built as build.sh does. The core's manifest is for the root, which has it
+          # One of the actors, built as build.sh does. The core's and the gateway's manifests are for the root, which has them
           # built in; bytes/ is for the core
           wasm = dir: pkgs.stdenv.mkDerivation {
             name = "packs-${dir}";
             src = lib.fileset.toSource {
               root = ./.;
-              fileset = lib.fileset.unions [ (./. + "/${dir}") ./core/manifest.toml ./bytes ];
+              fileset = lib.fileset.unions [ (./. + "/${dir}") ./core/manifest.toml ./gateway/manifest.toml ./bytes ];
             };
             sourceRoot = "source/${dir}";
             cargoDeps = pkgs.rustPlatform.importCargoLock (vendored (./. + "/${dir}/Cargo.lock"));
@@ -85,6 +85,7 @@
             ntwk-compose -o $out/packs-core.wasm ${wasm "core"}/packs_core.wasm \
               ${wasm "rules"}/packs_rules.wasm ${wasms}/ntwk-sync.wasm ${wasms}/ntwk-causal.wasm ${wasms}/ntwk-client.wasm \
               ${wasms}/ntwk-accepting.wasm ${wasms}/ntwk-quorum.wasm
+            ntwk-compose -o $out/packs-gateway.wasm ${wasm "gateway"}/packs_gateway.wasm ${wasm "reads"}/packs_reads.wasm
           '';
 
           # What the host and its tests depend on, compiled as `cargo test --release` does in the dev shell:

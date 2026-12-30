@@ -86,6 +86,7 @@ pack-registry get pack:counter:latest -o counter.wasm
 A keeper runs the app without its host, from four files: `packs-app.wasm`, the root; `ntwk-node.wasm` and
 `packs-core.wasm`, the packages it spawns; and `ntwk-node.toml`. They're what can't come from pack-registry itself, so
 each [release](https://github.com/colinrozzi/pack-registry/releases) has them, with a `.sha256` each: no Nix.
+It has a fifth, `packs-gateway.wasm`, only for serving over HTTP (below).
 In a keeper it does what `pack-registry keep` does, in the same home, so only one of them runs at a time.
 
 [examples/keep.toml](examples/keep.toml) starts with the commands that get them, and the rest of it is for the
@@ -101,6 +102,40 @@ it, before you put the new files there.
 A host needn't have the app's packages by name. Whoever spawns `packs-app` can find the wasms of `ntwk-node` and
 `packs-core` itself, and give them to `ntwk:packs/app.setup-from`, after `setup`'s arguments. Its grant of `runtime` is
 then `{ children = true }`, as `built_in_only` would refuse them. A keeper uses `setup` until it resolves `pack:` names.
+
+### Getting a pack in CI
+
+Or anywhere else without a node: with curl, from a node that serves what it has over HTTP. Pin the sha256, and check
+it. The one who serves the bytes isn't trusted, and neither is a version or a tag as they say it, but bytes with that hash are
+the ones you looked at when you pinned them:
+
+```sh
+sha256=0000000000000000000000000000000000000000000000000000000000000000
+curl -fsSL --retry 5 -o counter.wasm https://packs.colinrozzi.com/pack/counter@1.2.0
+echo "$sha256  counter.wasm" | sha256sum -c
+```
+
+`pack-registry ls` says it, on a node of yours, which has checked who released it. So does the index, and an answer's
+`X-Sha256` header, but those are only the server's word: enough to see that a download is whole.
+
+| | |
+|---|---|
+| `/index.json` | each packs ntwk there: its packs, their versions (`kind`, `sha256`, `time`, ...) and tags (what each names, and whether it's `final`) |
+| `/pack/<name>@<version>` | a release's bytes |
+| `/pack/<name>:<tag>` | the same, by a tag: the last one that's final |
+| `/pack/sha256:<hex>` | the same, whoever released them |
+
+- It's 404 for what isn't there, and 503, which `--retry` tries again, for a release that no node that's up has all the
+  bytes of. Its node fetches what it hasn't got from its peers.
+- With more than one packs ntwk there, a name needs `?in=<its name or id>`, or it's 400. A hash doesn't.
+- It only reads. Releasing a pack takes a key, and a node.
+
+### Serving over HTTP
+
+A keeper's list can name an address for that: [examples/keep.toml](examples/keep.toml) says how. Then the app
+runs one more actor, `packs-gateway`, which answers anyone, with whatever its node has, of every packs ntwk that has. It's
+plain HTTP/1.1 and one request a connection: have it listen on this machine only, and put something in front that does TLS,
+and waits for slow clients' requests (Caddy does both). Off, unless the list says it.
 
 ### Another machine
 
@@ -151,7 +186,8 @@ It's made as [ntwk-tickets](https://github.com/colinrozzi/ntwk-tickets) is: a pr
 ```text
 packs-app                   app/              granted in src/runtime.rs, or a keeper's list
   ├── ntwk-node             ntwk's node/manifest.toml: its store, and a key of its own
-  └── packs-core            core/manifest.toml: your key and its node's, the bytes folder, listening where it syncs
+  ├── packs-core            core/manifest.toml: your key and its node's, the bytes folder, listening where it syncs
+  └── packs-gateway         gateway/manifest.toml: listening where it serves. Only if a keeper's list says where
 ```
 
 ```
@@ -160,10 +196,12 @@ rules/   packs-rules, a package: the events, which count, what a name means, the
 bytes/   packs-bytes, a crate with no I/O: pieces, the two messages about them, whom to ask next
 core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal, ntwk-client,
          ntwk-accepting and ntwk-quorum into one actor, with packs-bytes built in
+gateway/ what answers HTTP: composed with reads/ into an actor of its own
+reads/   packs-reads, a package: the five things the gateway can ask of the core
 src/     the host: runtime.rs (the runtime and the root), lib.rs (App: running it, calling the core),
          main.rs (keep), oneshot.rs (the commands), names.rs
 tests/   rules.rs, what counts and what's final, in several orders; core.rs, apps syncing, and peers that lie;
-         commands.rs, the binary's commands, two keepers, and three nodes that are a quorum; app.rs, the app from its wasms;
+         commands.rs, the binary's commands, two keepers, one that serves over HTTP, and three nodes that are a quorum; app.rs, the app from its wasms;
          release.sh, a release's files, got as examples/keep.toml says, under a keeper
 ```
 

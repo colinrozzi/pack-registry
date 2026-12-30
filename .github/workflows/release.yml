@@ -1,7 +1,7 @@
 name: release
 
 # A pushed tag, vX.Y.Z, puts what a keeper needs to run the packs app on a GitHub release of that name, each
-# file with its .sha256: packs-app.wasm, packs-core.wasm, ntwk-node.wasm and ntwk-node.toml. They're the same for
+# file with its .sha256: packs-app.wasm, packs-core.wasm, packs-gateway.wasm, ntwk-node.wasm and ntwk-node.toml. They're the same for
 # every platform. It's made last, from the very files that were tested, when all the tests pass.
 #
 # A pull request does all of that but the release, with the files as the run's artifact.
