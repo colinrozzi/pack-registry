@@ -31,7 +31,7 @@ mod tests {
 
     #[test]
     fn a_packs_ntwk_goes_by_its_name_or_the_start_of_its_id_and_needs_neither_if_its_the_only_one() {
-        let p = |id: &str, name: &str, here: bool| Packs { id: id.repeat(16), name: name.into(), author: String::new(), publishers: vec![], quorum: 0, members: vec![], events: 1, accepts: 0, here };
+        let p = |id: &str, name: &str, here: bool| Packs { id: id.repeat(16), name: name.into(), author: String::new(), publishers: vec![], quorum: 0, members: vec![], accepting: vec![], events: 1, accepts: 0, here };
         let one = [p("abcd", "mine", true), p("ffff", "", false)];
         assert_eq!(find_ntwk(&one, None).unwrap().name, "mine");
         let two = [p("abcd", "mine", true), p("0123", "theirs", true), p("4567", "theirs", true)];

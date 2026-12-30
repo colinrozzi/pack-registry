@@ -8,7 +8,7 @@ writing an event, synced like any ntwk's; its bytes are fetched by hash, from wh
 pack-registry keep                                     # a node that stays up (or a keeper runs it: below)
 
 pack-registry new packs                                # a packs ntwk: you say who may release what in it
-pack-registry publish counter.wasm --name counter --version 1.2.0 --manifest counter.toml
+pack-registry publish counter.wasm --name counter --version 1.2.0 --manifest counter.toml --description "counts what it's sent"
 pack-registry ls
 pack-registry get pack:counter@1.2.0 -o counter.wasm   # here, or on any machine that syncs with this one
 ```
@@ -24,7 +24,7 @@ This is step 1. Not yet: a keeper's list, `require` and `spawn-actor` taking `pa
 | `new <name> [--member <node's key>]... [--quorum <n>]` | start a packs ntwk. A machine mostly follows one. It has tags if it names members |
 | `follow <id>` | have someone else's, by its id |
 | `ls [<pack>]` | what's released, who may release it, and its tags: each final, or not |
-| `publish <file> --name <pack> --version <version> [--manifest <toml>]` | release an actor's wasm, or a `.wisp` module |
+| `publish <file> --name <pack> --version <version> [--manifest <toml>] [--description <line>]` | release an actor's wasm, or a `.wisp` module |
 | `tag <pack> <tag> <version>` | have a tag name this version from now on, and wait until it's final |
 | `get <pack:...> [-o <file>]` | fetch a pack's bytes, and write them to a file. Without `-o` they're only kept here |
 | `publisher <pack> <key>` | as its creator, let a key release a pack |
@@ -38,6 +38,10 @@ A pack goes by `pack:<name>@<version>`, by a tag, `pack:<name>:<tag>`, or by its
   moment, by nodes that couldn't know of each other, it's an error to get it, which lists them by their hashes.
 - **A manifest** is the actor's Theater manifest, for the grants it needs. Its `name`, `version` and `package` are left
   out of the release, which says them. `ls --json` and `get --json` show it.
+- **A description** is one line on what the pack is, at most 200 bytes. Say it once: the next versions have it too,
+  until one is released with another, or with `--description ""` for none.
+- **A release's time** is when its author says it was written; it orders nothing. `ls` shows the day, and `--json` has
+  `time`, or null for a release made with v0.1.1 or before, which has no description either.
 - `--in <name|id>` says which packs ntwk, if you have more than one; `--json` prints the answer as JSON;
   `--timeout <seconds>` is how long to wait, 60 if not said. A `get` that ran out goes on, the next time, from what it
   got.
@@ -91,6 +95,9 @@ files instead: `nix build .#app -o ~/.local/share/keeper/packages/packs`.
 One keeper has one `ntwk-node`, so its apps have to be built with the same ntwk (their flake.locks): it refuses a list
 with two.
 
+**From v0.1.1 or before:** the app needs the time now, so add `timer` to its handlers in your list, as the example has
+it, before you put the new files there.
+
 A host needn't have the app's packages by name. Whoever spawns `packs-app` can find the wasms of `ntwk-node` and
 `packs-core` itself, and give them to `ntwk:packs/app.setup-from`, after `setup`'s arguments. Its grant of `runtime` is
 then `{ children = true }`, as `built_in_only` would refuse them. A keeper uses `setup` until it resolves `pack:` names.
@@ -122,8 +129,16 @@ actor that may call it can:
 fetch(ntwk, name) -> { have, pieces, release }    ask for what's missing; call until it has the release
 piece(hash) -> bytes                              each of the release's pieces in turn is the pack
 keep(piece) -> hash                               to release one: keep its pieces,
-release(ntwk, pack, version, type, pieces, manifest, key-name) -> id        and then write the event
+release(ntwk, pack, version, type, pieces, manifest, description, key-name) -> id        and then write the event
 ```
+
+`releases(ntwk)` lists them, each with its `description` (`""`: none) and `time` (ms since 1970, 0: not said). A
+`release` whose `description` is none, not `""`, has that of the pack's last one.
+
+`events(ntwk, after, limit) -> { events, last, more }` pages through what was signed, in the order this node stored it,
+whether it counts or not: start `after` 0, then after each page's `last`. An event has its `id`, `kind`, `author`,
+`time`, `parents` and `says`, its whole body. A member's accepts are in a ntwk of its own: `ntwks()` has their ids, as
+`accepting`, and `events` takes one of those too.
 
 `tags(ntwk)` and `tag(ntwk, pack, tag, version, key-name)` list and write tags, and `fetch` takes a tag's name.
 `ntwk` is `""` for the one there is. `ntwk:packs/app.core` answers which actor the core is.

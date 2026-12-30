@@ -37,6 +37,8 @@ type = "message-server"
 [[app.packs.handler]]
 type = "random"
 [[app.packs.handler]]
+type = "timer"
+[[app.packs.handler]]
 type = "lifecycle"
 [[app.packs.handler]]
 type = "runtime"

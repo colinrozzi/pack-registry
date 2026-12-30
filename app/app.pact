@@ -11,7 +11,7 @@
 // core is running.
 //
 // Any Theater host can run it (pack-registry, src/runtime.rs, or a keeper): it needs the handlers
-// self, rpc, message-server, random, lifecycle, runtime (its children: the built-in packages
+// self, rpc, message-server, random, timer, lifecycle, runtime (its children: the built-in packages
 // ntwk-node and packs-core, or wasms it's given, which a built_in_only grant refuses), filesystem
 // (its files), keys (ntwk-me, ntwk-node-*) and tcp (listening where it syncs); one call of setup,
 // whose arguments are text, or of setup-from, which takes the children's wasms too; and then

@@ -75,6 +75,8 @@ fn rules_releases(ntwk: String) -> Value;
 fn rules_tags(ntwk: String) -> Value;
 #[import(module = "ntwk:packs/rules", name = "find")]
 fn rules_find(ntwk: String, name: String) -> Value;
+#[import(module = "ntwk:packs/rules", name = "events")]
+fn rules_events(ntwk: String, after: u64, limit: u32) -> Value;
 #[import(module = "ntwk:packs/rules", name = "naming")]
 fn rules_naming(piece: String) -> Vec<String>;
 #[import(module = "ntwk:packs/rules", name = "start")]
@@ -85,7 +87,7 @@ fn rules_publisher(ntwk: String, pack: String, key: String, key_name: String) ->
 fn rules_remove(ntwk: String, pack: String, key: String, key_name: String) -> Result<String, String>;
 #[import(module = "ntwk:packs/rules", name = "release")]
 #[allow(clippy::too_many_arguments)]
-fn rules_release(ntwk: String, pack: String, version: String, kind: String, hash: String, pieces: Vec<String>, manifest: String, key_name: String) -> Result<String, String>;
+fn rules_release(ntwk: String, pack: String, version: String, kind: String, hash: String, pieces: Vec<String>, manifest: String, description: Value, key_name: String) -> Result<String, String>;
 #[import(module = "ntwk:packs/rules", name = "tag")]
 fn rules_tag(ntwk: String, pack: String, tag: String, version: String, key_name: String) -> Result<String, String>;
 #[import(module = "ntwk:packs/rules", name = "follow")]
@@ -479,6 +481,14 @@ fn tags(ntwk: String) -> Value {
     }
 }
 
+#[export(name = "ntwk:packs/core.events")]
+fn events(ntwk: String, after: u64, limit: u32) -> Value {
+    match ready() {
+        Ok(()) => rules_events(ntwk, after, limit),
+        Err(e) => answer(Err(e), ValueType::Record("page".to_string())),
+    }
+}
+
 #[export(name = "ntwk:packs/core.fetch")]
 fn fetch(ntwk: String, name: String) -> Value {
     answer(fetch_pack(ntwk, name), ValueType::Record("fetched".to_string()))
@@ -508,12 +518,13 @@ fn keep(data: Vec<u8>) -> Value {
 }
 
 #[export(name = "ntwk:packs/core.release")]
-fn release(ntwk: String, pack: String, version: String, kind: String, pieces: Vec<String>, manifest: String, key_name: String) -> Value {
+#[allow(clippy::too_many_arguments)]
+fn release(ntwk: String, pack: String, version: String, kind: String, pieces: Vec<String>, manifest: String, description: Value, key_name: String) -> Value {
     string(ready().and_then(|_| {
         if let Some(bad) = pieces.iter().find(|p| !is_hash(p)) {
             return Err(format!("a piece goes by its hash, 64 hex, not {}", bad));
         }
-        rules_release(ntwk, pack, version, kind, hash_of(&pieces)?, pieces, manifest, key_name)
+        rules_release(ntwk, pack, version, kind, hash_of(&pieces)?, pieces, manifest, description, key_name)
     }))
 }
 

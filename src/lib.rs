@@ -44,6 +44,8 @@ pub struct Packs {
     /// how many of its members make a tag final (0: it has none), and their nodes' keys
     pub quorum: u32,
     pub members: Vec<String>,
+    /// the members' accepting ntwks, in the same order: [`App::events`] lists what's here of each
+    pub accepting: Vec<String>,
     /// how many events count so far
     pub events: u32,
     /// and how much is here of its members' accepting ntwks
@@ -68,6 +70,11 @@ pub struct Release {
     pub pieces: Vec<String>,
     /// an actor's: its Theater manifest, without its name, version and package
     pub manifest: String,
+    /// one line on what the pack is, or ""
+    pub description: String,
+    /// when its author says it was released, in ms since 1970, or 0. In JSON it's text, or null
+    #[serde(serialize_with = "as_text")]
+    pub time: u64,
     /// its version was released as something else too, so it goes by its hash only
     pub clashes: bool,
 }
@@ -87,6 +94,39 @@ pub struct Tag {
     /// enough members accepted it
     #[serde(rename = "final")]
     pub is_final: bool,
+}
+
+/// A signed event, whether or not it counts
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub id: String,
+    pub author: String,
+    /// `packs`, `publisher`, `remove`, `release`, `tag`; `accepting` or `accept` in a member's ntwk
+    pub kind: String,
+    /// when its author says it was written, in ms since 1970, or 0
+    pub time: u64,
+    pub parents: Vec<String>,
+    /// its whole body
+    pub says: String,
+}
+
+/// Some of a ntwk's events, in the order this node stored them
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub events: Vec<Event>,
+    /// where the next page starts after
+    pub last: u64,
+    pub more: bool,
+}
+
+/// A time in ms since 1970 as text, if it is one
+pub fn when(ms: u64) -> Option<String> {
+    let at = i64::try_from(ms).ok().filter(|ms| *ms > 0)?;
+    Some(chrono::DateTime::from_timestamp_millis(at)?.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn as_text<S: serde::Serializer>(ms: &u64, to: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&when(*ms), to)
 }
 
 /// How far a fetch is
@@ -320,6 +360,7 @@ impl App {
                 publishers: publishers(p),
                 quorum: u32_of(field(p, "quorum")),
                 members: items(field(p, "members")).iter().map(|m| string(Some(m))).collect(),
+                accepting: items(field(p, "accepting")).iter().map(|o| string(Some(o))).collect(),
                 accepts: u32_of(field(p, "accepts")),
                 events: u32_of(field(p, "events")),
                 here: is(field(p, "here")),
@@ -352,6 +393,21 @@ impl App {
             .collect())
     }
 
+    /// The events of a packs ntwk this node holds, or of a member's accepting one ([`Packs::accepting`]), whether they
+    /// count or not: at most `limit` of those after a position (0: from the start), which the last page's `last` is
+    pub async fn events(&self, ntwk: &str, after: u64, limit: u32) -> Result<Page, String> {
+        let v = self.call("events", vec![s(ntwk), Value::U64(after), Value::U32(limit)]).await?;
+        let events = items(field(&v, "events")).iter().map(|e| Event {
+            id: string(field(e, "id")),
+            author: string(field(e, "author")),
+            kind: string(field(e, "kind")),
+            time: u64_of(field(e, "time")),
+            parents: items(field(e, "parents")).iter().map(|p| string(Some(p))).collect(),
+            says: string(field(e, "says")),
+        });
+        Ok(Page { events: events.collect(), last: u64_of(field(&v, "last")), more: is(field(&v, "more")) })
+    }
+
     /// Start a packs ntwk: answers its id. Its tags are final once `quorum` of the `members` accept them, nodes by
     /// their keys (0: the least that's more than half). With none it can't have tags
     pub async fn start(&self, name: &str, members: &[String], quorum: u32) -> Result<String, String> {
@@ -370,13 +426,16 @@ impl App {
         self.call(if may { "publisher" } else { "remove" }, vec![s(ntwk), s(pack), s(key), self.writes_with()]).await.map(text)
     }
 
-    /// Release a pack: keep its bytes here, and write the event. Answers its id
-    pub async fn publish(&self, ntwk: &str, pack: &str, version: &str, kind: &str, data: &[u8], manifest: &str) -> Result<String, String> {
+    /// Release a pack: keep its bytes here, and write the event. Answers its id. Without a `description` it has the
+    /// one of the pack's last release, and with "" none
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish(&self, ntwk: &str, pack: &str, version: &str, kind: &str, data: &[u8], manifest: &str, description: Option<&str>) -> Result<String, String> {
         let mut pieces = Vec::new();
         for piece in data.chunks(PIECE) {
             pieces.push(s(&text(self.call("keep", vec![Value::Bytes(piece.to_vec())]).await?)));
         }
-        self.call("release", vec![s(ntwk), s(pack), s(version), s(kind), list(ValueType::String, pieces), s(manifest), self.writes_with()]).await.map(text)
+        let description = Value::Option { inner_type: ValueType::String, value: description.map(|d| Box::new(s(d))) };
+        self.call("release", vec![s(ntwk), s(pack), s(version), s(kind), list(ValueType::String, pieces), s(manifest), description, self.writes_with()]).await.map(text)
     }
 
     /// Sync a packs ntwk from whoever has it
@@ -525,6 +584,13 @@ fn u32_of(v: Option<&Value>) -> u32 {
     }
 }
 
+fn u64_of(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::U64(n)) => *n,
+        _ => 0,
+    }
+}
+
 fn release(r: &Value) -> Release {
     Release {
         id: string(field(r, "id")),
@@ -536,6 +602,8 @@ fn release(r: &Value) -> Release {
         hash: string(field(r, "hash")),
         pieces: items(field(r, "pieces")).iter().map(|p| string(Some(p))).collect(),
         manifest: string(field(r, "manifest")),
+        description: string(field(r, "description")),
+        time: u64_of(field(r, "time")),
         clashes: is(field(r, "clashes")),
     }
 }

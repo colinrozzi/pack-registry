@@ -29,6 +29,8 @@ record packs {
     // the member nodes its genesis names, by their keys, and how many of them make a tag final. 0: none
     quorum: u32,
     members: list<string>,
+    // the members' accepting ntwks, in the same order, for `events`. None until its genesis is here
+    accepting: list<string>,
     // the events that count so far
     events: u32,
     // and what's here of its members' accepting ntwks
@@ -50,6 +52,10 @@ record release {
     hash: string,
     pieces: list<string>,
     manifest: string,
+    // one line on what the pack is, or "": it isn't said, as in a release from before there was one
+    description: string,
+    // when its author says it was released, in ms since 1970: 0 if it doesn't say, as in one from before
+    time: u64,
     // this version was released as something else too: it can't be loaded by its name
     clashes: bool,
 }
@@ -68,6 +74,26 @@ record tag {
     hash: string,
     // enough members have accepted it: that can't be undone, but a tag that follows it can take its place
     final: bool,
+}
+
+// a signed event, as it is: whether it counts isn't said. Its ids and keys are bare, but for those in what it says
+record entry {
+    id: string,
+    author: string,
+    // packs, publisher, remove, release or tag; accepting or accept, in a member's ntwk. "" if it doesn't say
+    kind: string,
+    // when its author says it was written, in ms since 1970: 0 if it doesn't say, as an accept never does
+    time: u64,
+    parents: list<string>,
+    // its body, whole
+    says: string,
+}
+
+record page {
+    events: list<entry>,
+    // the last one's position, for the next page to start after
+    last: u64,
+    more: bool,
 }
 
 record stored-event {
@@ -161,11 +187,12 @@ imports {
         releases: func(ntwk: string) -> result<list<release>, string>,
         tags: func(ntwk: string) -> result<list<tag>, string>,
         find: func(ntwk: string, name: string) -> result<list<release>, string>,
+        events: func(ntwk: string, after: u64, limit: u32) -> result<page, string>,
         naming: func(piece: string) -> list<string>,
         start: func(name: string, members: list<string>, quorum: u32, key-name: string) -> result<string, string>,
         publisher: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
         remove: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
-        release: func(ntwk: string, pack: string, version: string, kind: string, hash: string, pieces: list<string>, manifest: string, key-name: string) -> result<string, string>,
+        release: func(ntwk: string, pack: string, version: string, kind: string, hash: string, pieces: list<string>, manifest: string, description: option<string>, key-name: string) -> result<string, string>,
         tag: func(ntwk: string, pack: string, tag: string, version: string, key-name: string) -> result<string, string>,
         follow: func(ntwk: string) -> result<_, string>,
         offered: func() -> list<string>,
@@ -198,6 +225,12 @@ exports {
     // its tags that stand, by pack and tag: first the final one, if there is one
     ntwk:packs/core.tags: func(ntwk: string) -> result<list<tag>, string>,
 
+    // The signed events this node holds of a packs ntwk, or of one of its members' accepting ntwks (packs.accepting), by
+    // its id, in the order this node stored them, whether they count or not. At most `limit` (and 256) of those after a
+    // position: 0 for the start, then each page's `last` while there's `more`, and later for what's new. A page can
+    // be shorter, if its events are large. A ntwk that isn't here has none
+    ntwk:packs/core.events: func(ntwk: string, after: u64, limit: u32) -> result<page, string>,
+
     // Get a pack here, by `pack:<name>@<version>`, `pack:<name>:<tag>` or `pack:sha256:<hex>`, in a packs ntwk
     // ("": the one there is, or for a hash any). A tag means the last one that's final. It asks for what's missing and answers at once: call it until it answers
     // the release. It's an error if there's no such release, or a version of different things, or no peer
@@ -207,9 +240,11 @@ exports {
     ntwk:packs/core.piece: func(hash: string) -> result<list<u8>, string>,
 
     // Release a pack. First keep its bytes, in pieces of 64 KiB, the last one what's left: each answers
-    // its hash. Then release them, in turn: this works out the pack's hash, and writes the event
+    // its hash. Then release them, in turn: this works out the pack's hash, and writes the event.
+    // `description` is one line on what the pack is, at most 200 bytes: none for that of the pack's last release, "" for no
+    // description any more
     ntwk:packs/core.keep: func(piece: list<u8>) -> result<string, string>,
-    ntwk:packs/core.release: func(ntwk: string, pack: string, version: string, kind: string, pieces: list<string>, manifest: string, key-name: string) -> result<string, string>,
+    ntwk:packs/core.release: func(ntwk: string, pack: string, version: string, kind: string, pieces: list<string>, manifest: string, description: option<string>, key-name: string) -> result<string, string>,
 
     // These write an event too, signed with one of my keys, by its name, and answer its id. Start a
     // packs ntwk: that's its id. Its tags are final once `quorum` of the member nodes (by their keys, 64 hex)

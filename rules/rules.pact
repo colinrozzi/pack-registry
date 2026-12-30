@@ -11,11 +11,17 @@
 //     [quorum <k>\nmember <key>\n...]
 //   kind publisher\npack <pack>\nkey <key>\n     the creator: this key may release this pack
 //   kind remove\npack <pack>\nkey <key>\n        the creator: it no longer may
-//   kind release\npack <pack>\nversion <version>\ntype <module|actor>\nhash <hash>\n
+//   kind release\npack <pack>\nversion <version>\n[description <line>\n]type <module|actor>\nhash <hash>\n
 //     piece <hash>\n...\n[\n<manifest>]          the creator, or a publisher of that pack
 //   kind tag\npack <pack>\ntag <tag>\nrelease <hash>\n
 //                                               the same: this tag means this release (its event's id)
 //
+// Each says, too, when its author wrote it: `time <ms>\n`, in ms since 1970, after its kind. That and a release's
+// description are told to callers, and decide nothing: an event without them, or with one that makes no sense,
+// counts as it would have.
+//
+// - A description is one line on what the pack is, at most 200 bytes. Each release says its own: one written without
+//   a word on it repeats that of the pack's last release.
 // - A pack's name, a version and a tag are 1 to 64 of the letters, the digits and `._-+`, so a pack is named by
 //   `pack:<name>@<version>` or `pack:<name>:<tag>`. A version is a name too: nothing compares two. A pack named
 //   sha256 has no tags, as `pack:sha256:...` is a hash.
@@ -76,6 +82,8 @@ record packs {
     // the member nodes its genesis names, by their keys, and how many of them make a tag final. 0: none
     quorum: u32,
     members: list<string>,
+    // the members' accepting ntwks, in the same order, for `events`. None until its genesis is here
+    accepting: list<string>,
     // the events that count so far
     events: u32,
     // and what's here of its members' accepting ntwks
@@ -97,6 +105,10 @@ record release {
     hash: string,
     pieces: list<string>,
     manifest: string,
+    // one line on what the pack is, or "": it isn't said, as in a release from before there was one
+    description: string,
+    // when its author says it was released, in ms since 1970: 0 if it doesn't say, as in one from before
+    time: u64,
     // this version was released as something else too: it can't be loaded by its name
     clashes: bool,
 }
@@ -115,6 +127,26 @@ record tag {
     hash: string,
     // enough members have accepted it: that can't be undone, but a tag that follows it can take its place
     final: bool,
+}
+
+// a signed event, as it is: whether it counts isn't said. Its ids and keys are bare, but for those in what it says
+record entry {
+    id: string,
+    author: string,
+    // packs, publisher, remove, release or tag; accepting or accept, in a member's ntwk. "" if it doesn't say
+    kind: string,
+    // when its author says it was written, in ms since 1970: 0 if it doesn't say, as an accept never does
+    time: u64,
+    parents: list<string>,
+    // its body, whole
+    says: string,
+}
+
+record page {
+    events: list<entry>,
+    // the last one's position, for the next page to start after
+    last: u64,
+    more: bool,
 }
 
 // ntwk-sync's (../ntwk/sync/package/sync.pact)
@@ -209,6 +241,13 @@ imports {
     theater:simple/random {
         random-u64: func() -> u64,
     }
+    theater:simple/timer {
+        now: func() -> u64,
+    }
+    // for the node's own list, a page of any size
+    theater:simple/rpc {
+        call: func(actor-id: string, function: string, params: value, options: value) -> value,
+    }
     ntwk:client/node {
         use: func(node: string) -> result<_, string>,
         key: func(name: string) -> result<string, string>,
@@ -265,15 +304,19 @@ exports {
     // a hash any). There can be more than one release of it: they're of the same bytes, and by a version
     // the same manifest too. None, or ones that aren't the same, is an error
     ntwk:packs/rules.find: func(ntwk: string, name: string) -> result<list<release>, string>,
+    // The events the node holds of a ntwk, by its bare id, in the order it stored them: at most `limit` (and 256) of
+    // those after a position, 0 for the start. It can be fewer, if they're large
+    ntwk:packs/rules.events: func(ntwk: string, after: u64, limit: u32) -> result<page, string>,
     // the packs ntwks with a release that names this piece
     ntwk:packs/rules.naming: func(piece: string) -> list<string>,
+    // A release without a description has the pack's last one's; with "", none.
     // Each of these writes an event, signed with one of my keys, by its name ("": ntwk-me), and
     // answers its id. Start a packs ntwk: that's its id. With members (nodes' keys, bare), its tags are final once
     // `quorum` of them accept (0: the least that's more than half)
     ntwk:packs/rules.start: func(name: string, members: list<string>, quorum: u32, key-name: string) -> result<string, string>,
     ntwk:packs/rules.publisher: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
     ntwk:packs/rules.remove: func(ntwk: string, pack: string, key: string, key-name: string) -> result<string, string>,
-    ntwk:packs/rules.release: func(ntwk: string, pack: string, version: string, kind: string, hash: string, pieces: list<string>, manifest: string, key-name: string) -> result<string, string>,
+    ntwk:packs/rules.release: func(ntwk: string, pack: string, version: string, kind: string, hash: string, pieces: list<string>, manifest: string, description: option<string>, key-name: string) -> result<string, string>,
     ntwk:packs/rules.tag: func(ntwk: string, pack: string, tag: string, version: string, key-name: string) -> result<string, string>,
     // sync a packs ntwk from whoever has it
     ntwk:packs/rules.follow: func(ntwk: string) -> result<_, string>,

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use pack_registry::names::find_ntwk;
-use pack_registry::{App, Identity, Options, Packs, Release, Tag, UNLISTED};
+use pack_registry::{when, App, Identity, Options, Packs, Release, Tag, UNLISTED};
 use tokio::time::sleep;
 
 use crate::{home, USAGE};
@@ -44,6 +44,7 @@ struct Args {
     name: Option<String>,
     version: Option<String>,
     manifest: Option<String>,
+    description: Option<String>,
     /// get's: where to write it
     out: Option<String>,
     /// the command's arguments
@@ -51,7 +52,7 @@ struct Args {
 }
 
 fn parse(command: &str, args: &[&str]) -> Result<Args, String> {
-    let mut a = Args { json: false, timeout: DEFAULT_TIMEOUT, identity: None, ntwk: None, node: false, members: Vec::new(), quorum: 0, name: None, version: None, manifest: None, out: None, words: Vec::new() };
+    let mut a = Args { json: false, timeout: DEFAULT_TIMEOUT, identity: None, ntwk: None, node: false, members: Vec::new(), quorum: 0, name: None, version: None, manifest: None, description: None, out: None, words: Vec::new() };
     let mut it = args.iter();
     while let Some(&arg) = it.next() {
         if !arg.starts_with('-') {
@@ -78,6 +79,7 @@ fn parse(command: &str, args: &[&str]) -> Result<Args, String> {
             "--name" if command == "publish" => a.name = Some(value()?),
             "--version" if command == "publish" => a.version = Some(value()?),
             "--manifest" if command == "publish" => a.manifest = Some(value()?),
+            "--description" if command == "publish" => a.description = Some(value()?),
             "-o" if command == "get" => a.out = Some(value()?),
             "--timeout" => {
                 let v = value()?;
@@ -203,7 +205,7 @@ async fn run(command: &str, args: &Args, waiting: &RefCell<String>) -> Result<()
     if let Some(pack) = pack {
         let (name, version) = (args.name.as_deref().unwrap_or(""), args.version.as_deref().unwrap_or(""));
         now("keeping its bytes here".to_string());
-        let id = app.publish(&packs.id, name, version, pack.kind, &pack.data, &pack.manifest).await?;
+        let id = app.publish(&packs.id, name, version, pack.kind, &pack.data, &pack.manifest, args.description.as_deref()).await?;
         reached(&app, &packs.id, &id, None, now).await?;
         let r = app.releases(&packs.id).await?.into_iter().find(|r| r.id == id).ok_or("it's written, but doesn't count: this version was released, or you were removed, at the same moment".to_string())?;
         return print(args.json, &r, || print_release(&r)).map_err(Failed::from);
@@ -396,7 +398,12 @@ fn print_tag(t: &Tag) {
 
 fn print_release(r: &Release) {
     let clash = if r.clashes { "  (released as different things at once: get it by its hash)" } else { "" };
-    println!("  pack:{}@{}  {}  pack:sha256:{}  by {}{clash}", r.pack, r.version, r.kind, r.hash, &r.author[..8]);
+    // the day, in UTC, that its author says
+    let on = when(r.time).map(|t| format!("  {}", t.split('T').next().unwrap_or(""))).unwrap_or_default();
+    println!("  pack:{}@{}  {}  pack:sha256:{}  by {}{on}{clash}", r.pack, r.version, r.kind, r.hash, &r.author[..8]);
+    if !r.description.is_empty() {
+        println!("    {}", line(&r.description));
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +415,9 @@ mod tests {
         let a = parse("publish", &["counter.wasm", "--as", "runner", "--name", "counter", "--version", "1.2.0", "--manifest", "m.toml", "--in", "mine"]).unwrap();
         assert_eq!((a.identity, a.name.as_deref(), a.version.as_deref()), (Some(Identity::Runner), Some("counter"), Some("1.2.0")));
         assert_eq!((a.manifest.as_deref(), a.ntwk.as_deref(), a.words), (Some("m.toml"), Some("mine"), vec!["counter.wasm".to_string()]));
+        assert_eq!(a.description, None);
+        let a = parse("publish", &["a.wasm", "--name", "a", "--version", "1", "--description", ""]).unwrap();
+        assert_eq!(a.description.as_deref(), Some(""), "none from now on, which isn't the same as not saying");
         let a = parse("get", &["pack:counter@1.2.0", "-o", "c.wasm", "--timeout", "5"]).unwrap();
         assert_eq!((a.out.as_deref(), a.timeout), (Some("c.wasm"), Duration::from_secs(5)));
         let k = "ab".repeat(32);
@@ -426,6 +436,8 @@ mod tests {
             ("get", vec![]),
             ("get", vec!["pack:a@1", "-o"]),
             ("publish", vec!["a.wasm", "--name", "a"]),
+            ("publish", vec!["a.wasm", "--name", "a", "--version", "1", "--description"]),
+            ("tag", vec!["a", "latest", "1", "--description", "x"]),
             ("publish", vec!["a.wasm", "--name", "a", "--version", "1", "--as", "me"]),
             ("publisher", vec!["a"]),
             ("remove", vec!["a", "b", "-o", "c"]),
