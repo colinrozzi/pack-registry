@@ -32,3 +32,15 @@ runs:
         extra-conf: |
           extra-trusted-public-keys = box-1:+V6i0m3IAytWdHiS/R0o/Git7VMLZ28WCaxHj2jS6gA=
           ${{ env.NIX_CACHE_CONF }}
+    # The daemon takes it in a moment after it starts, and a Nix that's refused before that does without the cache for a
+    # minute, which is long enough to begin compiling everything. A run without it is right, only slow: so a warning
+    - name: Nix can log in to the cache
+      if: inputs.cache-password != ''
+      shell: bash
+      run: |
+        for i in $(seq 15); do
+          if said=$(nix store info --store https://cache.colinrozzi.com 2>&1); then echo "the cache answers, at try $i"; exit 0; fi
+          sleep 1
+        done
+        echo "$said"
+        echo "::warning::Nix can't use cache.colinrozzi.com: what it has is compiled here instead"

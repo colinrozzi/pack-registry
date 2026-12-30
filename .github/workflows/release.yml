@@ -45,13 +45,6 @@ jobs:
       - run: cd bytes && nix develop .. -c cargo test
       - name: The files, installed as examples/keep.toml says, under a keeper
         run: nix develop .#ci -c tests/release.sh result
-      # Not a failure: a run without the cache is right, only slow
-      - name: The cache answered
-        if: always()
-        run: |
-          refused=$(sudo journalctl -u nix-daemon -u determinate-nixd --no-pager | grep -c 'cache.colinrozzi.com.*HTTP error' || true)
-          [ "$refused" = 0 ] || echo "::warning::cache.colinrozzi.com refused Nix $refused times: what it has was compiled here"
-
   release:
     needs: test
     if: github.event_name == 'push' && github.ref_type == 'tag'
