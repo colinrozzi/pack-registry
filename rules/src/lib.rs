@@ -33,6 +33,10 @@ fn log(msg: String);
 fn key_sign(name: String, data: Vec<u8>) -> Result<String, String>;
 #[import(module = "theater:simple/random", name = "random-u64")]
 fn random_u64() -> u64;
+#[import(module = "theater:simple/timer", name = "now")]
+fn clock() -> u64;
+#[import(module = "theater:simple/rpc", name = "call")]
+fn rpc_call(actor_id: String, function: String, params: Value, options: Value) -> Value;
 
 #[import(module = "ntwk:client/node", name = "use")]
 fn node_use(node: String) -> Result<(), String>;
@@ -80,6 +84,10 @@ const KEY: &str = "ntwk-me";
 const RULES: &str = "packs 2";
 /// The longest name or version, in bytes
 const MAX_NAME: usize = 64;
+/// The longest description, in bytes
+const MAX_DESCRIPTION: usize = 200;
+/// How much the events of a page say, in all, before it ends: an event can be 1 MiB
+const PAGE: usize = 1 << 20;
 /// What ids and hashes, and keys, are named with, outside of here
 const ID: &str = "sha256:";
 const ED25519: &str = "ed25519:";
@@ -138,11 +146,13 @@ struct Release {
     hash: String,
     pieces: Vec<String>,
     manifest: String,
+    /// "" if it doesn't say
+    description: String,
 }
 
 impl Release {
     /// Whether it's the same thing as another of its version. Which pieces its bytes are in isn't part of
-    /// that: they follow from the hash, or they're wrong
+    /// that: they follow from the hash, or they're wrong. Nor is how it's described
     fn same(&self, other: &Release) -> bool {
         (&self.kind, &self.hash, &self.manifest) == (&other.kind, &other.hash, &other.manifest)
     }
@@ -153,6 +163,8 @@ struct Ev {
     /// the ntwk it's in
     ntwk: String,
     author: String,
+    /// when its author says it was written, in ms since 1970, or 0. It orders nothing
+    time: u64,
     says: Says,
     parents: Vec<String>,
     /// once delivered: the accepted events it follows, its parents or, for one that doesn't count,
@@ -278,6 +290,12 @@ impl Packs {
         self.releases.iter().filter(|((p, _), _)| p == pack).flat_map(|(_, ns)| ns).copied().find(|n| self.accepted[*n] == release && seen.has(*n))
     }
 
+    /// What the last release of a pack, in the order they're listed, says it is
+    fn described(&self, pack: &str) -> String {
+        let of = self.releases.iter().filter(|((p, _), _)| p == pack).flat_map(|(_, ns)| ns).copied();
+        of.max_by_key(|n| (self.nth(*n).1, &self.accepted[*n])).map(|n| self.release(n).description.clone()).unwrap_or_default()
+    }
+
     /// Whether this node accepts an event that counts, given what that follows. A tag has to descend from every
     /// one this node accepted for that name: that's from the last, as they're a line. One it accepted before
     /// it started may not have been delivered yet, and then nothing here descends from it
@@ -392,6 +410,8 @@ impl Packs {
 }
 
 struct State {
+    /// the node, an actor
+    store: String,
     /// my key: my nodes know each other by it, whoever signs
     me: String,
     /// this node's own, by which a packs ntwk names it a member
@@ -523,17 +543,34 @@ fn is_name(x: &str) -> bool {
 
 /// Whether this can be a packs ntwk's name: one line
 fn is_title(x: &str) -> bool {
-    !x.trim().is_empty() && x.len() <= MAX_NAME && !x.contains(char::is_control)
+    is_line(x, MAX_NAME)
+}
+
+fn is_line(x: &str, most: usize) -> bool {
+    !x.trim().is_empty() && x.len() <= most && !x.contains(char::is_control)
+}
+
+/// What a line of an event's body says, the first with this name, or "". It's all lines up to a blank one
+fn said<'a>(body: &'a str, name: &str) -> &'a str {
+    let head = body.split_once("\n\n").map_or(body, |(head, _)| head);
+    head.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')).unwrap_or("")
+}
+
+/// When an event's author says it was written, or 0
+fn time(body: &str) -> u64 {
+    said(body, "time").parse().unwrap_or(0)
 }
 
 /// An event as ntwk-client read it, as these rules see it
 fn read(e: &Value) -> Ev {
     let body = as_bytes(field(e, "body"));
+    let body = core::str::from_utf8(&body).unwrap_or("");
     Ev {
         id: bare(ID, &text(field(e, "id"))).to_string(),
         ntwk: bare(ID, &text(field(e, "sm"))).to_string(),
         author: bare(ED25519, &text(field(e, "author"))).to_string(),
-        says: core::str::from_utf8(&body).ok().and_then(says).unwrap_or(Says::Nothing),
+        time: time(body),
+        says: says(body).unwrap_or(Says::Nothing),
         parents: texts(field(e, "parents")).iter().map(|p| bare(ID, p).to_string()).collect(),
         follows: BTreeSet::new(),
         accepted: None,
@@ -544,8 +581,7 @@ fn read(e: &Value) -> Ev {
 
 fn says(body: &str) -> Option<Says> {
     let (head, rest) = body.split_once("\n\n").unwrap_or((body, ""));
-    // the first line that says it
-    let get = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')).unwrap_or("");
+    let get = |name: &str| said(body, name);
     let hex = |algorithm: &str, x: &str| Some(bare(algorithm, x).to_string()).filter(|h| !h.is_empty());
     let name = |x: &str| is_name(x).then(|| x.to_string());
     Some(match get("kind") {
@@ -556,8 +592,10 @@ fn says(body: &str) -> Option<Says> {
         kind @ ("publisher" | "remove") => Says::May { pack: name(get("pack"))?, key: hex(ED25519, get("key"))?, may: kind == "publisher" },
         "release" => {
             let pieces: Option<Vec<String>> = head.lines().filter_map(|l| l.strip_prefix("piece ")).map(|p| hex(ID, p)).collect();
+            // one that can't be isn't said
+            let description = Some(get("description")).filter(|d| is_line(d, MAX_DESCRIPTION)).unwrap_or("");
             let kind = Some(get("type")).filter(|t| *t == "actor" || (*t == "module" && rest.is_empty()))?.to_string();
-            Says::Release(Release { pack: name(get("pack"))?, version: name(get("version"))?, kind, hash: hex(ID, get("hash"))?, pieces: pieces.filter(|p| !p.is_empty())?, manifest: rest.to_string() })
+            Says::Release(Release { pack: name(get("pack"))?, version: name(get("version"))?, kind, hash: hex(ID, get("hash"))?, pieces: pieces.filter(|p| !p.is_empty())?, manifest: rest.to_string(), description: description.to_string() })
         }
         _ => return None,
     })
@@ -605,6 +643,8 @@ fn release_value(p: &Packs, n: usize, clashes: bool) -> Value {
             ("hash", s(&r.hash)),
             ("pieces", strings(&r.pieces)),
             ("manifest", s(&r.manifest)),
+            ("description", s(&r.description)),
+            ("time", Value::U64(e.time)),
             ("clashes", Value::Bool(clashes)),
         ],
     )
@@ -629,6 +669,7 @@ fn packs_value(st: &State, p: &Packs) -> Value {
             ("publishers", list("publisher", publishers)),
             ("quorum", Value::U32(p.members().map_or(0, |m| m.threshold))),
             ("members", strings(p.members().map_or(&[], |m| &m.keys))),
+            ("accepting", strings(&p.outputs)),
             ("events", Value::U32(p.accepted.len() as u32)),
             ("accepts", Value::U32(accepts as u32)),
             ("here", Value::Bool(p.here())),
@@ -650,8 +691,11 @@ fn public(key: &str) -> Result<String, String> {
     node_key(signer(key).to_string()).map(|k| bare(ED25519, &k).to_string())
 }
 
-/// Write an event of a packs ntwk, or, with none, the genesis of a new one. Answers its id
+/// Write an event of a packs ntwk, or, with none, the genesis of a new one: its body, with the time after its
+/// first line. Answers its id
 fn publish(key: &str, ntwk: Option<&str>, parents: Vec<String>, body: String) -> Result<String, String> {
+    let (kind, rest) = body.split_once('\n').unwrap_or((&body, ""));
+    let body = format!("{}\ntime {}\n{}", kind, clock(), rest);
     let sm = Value::Option { inner_type: ValueType::String, value: ntwk.map(|c| Box::new(Value::String(format!("{}{}", ID, c)))) };
     node_publish(signer(key).to_string(), sm, named(parents), body.into_bytes()).map(|id| bare(ID, &id).to_string())
 }
@@ -695,6 +739,7 @@ fn misnamed(what: &str, name: &str) -> String {
 #[export(name = "ntwk:packs/rules.setup")]
 fn setup(node: String, watcher: String) -> Value {
     string((|| {
+        let store = node.clone();
         node_use(node)?;
         let me = bare(ED25519, &node_key(KEY.to_string())?).to_string();
         // This node is mine, whoever signs: so what it writes of its own is my node's word. One whose key
@@ -708,7 +753,7 @@ fn setup(node: String, watcher: String) -> Value {
         };
         // none, if its key is gone: then no packs ntwk names it
         let node = ok(identity_key()).map(|k| bare(ED25519, &text(field(&k, "key"))).to_string()).unwrap_or_default();
-        STATE.set(State { me: me.clone(), node, offered: Vec::new(), ntwks: BTreeMap::new(), produces, outputs: BTreeMap::new(), consensus: BTreeSet::new(), members: BTreeMap::new(), asked: BTreeMap::new() });
+        STATE.set(State { store, me: me.clone(), node, offered: Vec::new(), ntwks: BTreeMap::new(), produces, outputs: BTreeMap::new(), consensus: BTreeSet::new(), members: BTreeMap::new(), asked: BTreeMap::new() });
         // every event from the first, and the ones still to come
         let every = Value::Option { inner_type: ValueType::List(Box::new(ValueType::String)), value: None };
         let since = Value::Option { inner_type: ValueType::U64, value: Some(Box::new(Value::U64(0))) };
@@ -842,6 +887,55 @@ fn find(ntwk: String, name: String) -> Value {
     answer(r, releases_type())
 }
 
+/// A page of what the node holds of a ntwk: its own list, and what each event says
+fn page(ntwk: &str, after: u64, limit: u32) -> Result<Value, String> {
+    set_up()?;
+    if !is_hex(ntwk) {
+        return Err(format!("a ntwk's id is 64 hex, not {}", ntwk));
+    }
+    let store = STATE.with(|st| st.store.clone());
+    let some = |n: u64| Value::Option { inner_type: ValueType::U64, value: Some(Box::new(Value::U64(n))) };
+    let args = Value::Tuple(vec![s(&format!("{}{}", ID, ntwk)), some(after), Value::U32(limit)]);
+    let listed = match rpc_call(store, "ntwk:core/ntwk-node.list".to_string(), args, Value::Option { inner_type: ValueType::U64, value: None }) {
+        Value::Result { value: Ok(v), .. } => *v,
+        other => return Err(format!("listing {}: {:?}", ntwk, other)),
+    };
+    let entries = field(&listed, "entries").map(items).ok_or("listing: no entries")?;
+    let mut more = matches!(field(&listed, "more"), Some(Value::Bool(true)));
+    let (mut events, mut last, mut size) = (Vec::new(), after, 0);
+    for e in entries {
+        // one at a time, as each can be large
+        let got = ok(node_events(vec![text(field(e, "core").and_then(|c| field(c, "id")))]))?;
+        let (Some(ev), Some(Value::U64(pos))) = (items(&got).first(), field(e, "pos")) else { return Err("listing: an event that isn't here".to_string()) };
+        let body = as_bytes(field(ev, "body"));
+        if !events.is_empty() && size + body.len() > PAGE {
+            more = true;
+            break;
+        }
+        size += body.len();
+        let says = String::from_utf8_lossy(&body);
+        let bare_all: Vec<String> = texts(field(ev, "parents")).iter().map(|p| bare(ID, p).to_string()).collect();
+        events.push(rec(
+            "entry",
+            vec![
+                ("id", s(bare(ID, &text(field(ev, "id"))))),
+                ("author", s(bare(ED25519, &text(field(ev, "author"))))),
+                ("kind", s(said(&says, "kind"))),
+                ("time", Value::U64(time(&says))),
+                ("parents", strings(&bare_all)),
+                ("says", s(&says)),
+            ],
+        ));
+        last = *pos;
+    }
+    Ok(rec("page", vec![("events", list("entry", events)), ("last", Value::U64(last)), ("more", Value::Bool(more))]))
+}
+
+#[export(name = "ntwk:packs/rules.events")]
+fn events(ntwk: String, after: u64, limit: u32) -> Value {
+    answer(page(&ntwk, after, limit), ValueType::Record("page".to_string()))
+}
+
 #[export(name = "ntwk:packs/rules.naming")]
 fn naming(piece: String) -> Vec<String> {
     if !STATE.is_set() {
@@ -881,7 +975,7 @@ fn remove(ntwk: String, pack: String, key: String, key_name: String) -> Value {
 
 #[export(name = "ntwk:packs/rules.release")]
 #[allow(clippy::too_many_arguments)]
-fn release(ntwk: String, pack: String, version: String, kind: String, hash: String, pieces: Vec<String>, manifest: String, key: String) -> Value {
+fn release(ntwk: String, pack: String, version: String, kind: String, hash: String, pieces: Vec<String>, manifest: String, description: Value, key: String) -> Value {
     string((|| {
         for (what, name) in [("pack", &pack), ("version", &version)] {
             if !is_name(name) {
@@ -891,7 +985,15 @@ fn release(ntwk: String, pack: String, version: String, kind: String, hash: Stri
         if kind == "module" && !manifest.is_empty() {
             return Err("a module has no manifest: it runs with its session's grants".to_string());
         }
-        let mut body = format!("kind release\npack {}\nversion {}\ntype {}\nhash {}{}\n", pack, version, kind, ID, hash);
+        let told = match description {
+            Value::Option { value: Some(d), .. } => Some(text(Some(&d)).trim().to_string()),
+            _ => None,
+        };
+        if told.as_ref().is_some_and(|d| !d.is_empty() && !is_line(d, MAX_DESCRIPTION)) {
+            return Err(format!("a description is one line, at most {} bytes", MAX_DESCRIPTION));
+        }
+        let head = format!("kind release\npack {}\nversion {}\n", pack, version);
+        let mut body = format!("type {}\nhash {}{}\n", kind, ID, hash);
         for p in &pieces {
             body.push_str(&format!("piece {}{}\n", ID, p));
         }
@@ -899,11 +1001,13 @@ fn release(ntwk: String, pack: String, version: String, kind: String, hash: Stri
             body.push('\n');
             body.push_str(&manifest);
         }
-        if !matches!(says(&body), Some(Says::Release(_))) {
+        if !matches!(says(&format!("{}{}", head, body)), Some(Says::Release(_))) {
             return Err("a release is of a module or an actor, by its hash and its pieces' (64 hex)".to_string());
         }
+        let mut description = String::new();
         let parents = heads(&ntwk, &key, |p, who, all| {
             let name = p.genesis().map_or("", |(_, name)| name);
+            description = told.unwrap_or_else(|| p.described(&pack));
             if !p.may(&pack, who, all) {
                 return Err(format!("{} may not release {} in {}: its creator lets it with `pack-registry publisher {} {}`", who, pack, name, pack, who));
             }
@@ -912,7 +1016,10 @@ fn release(ntwk: String, pack: String, version: String, kind: String, hash: Stri
                 None => Ok(()),
             }
         })?;
-        publish(&key, Some(&ntwk), parents, body)
+        if !description.is_empty() {
+            description = format!("description {}\n", description);
+        }
+        publish(&key, Some(&ntwk), parents, format!("{}{}{}", head, description, body))
     })())
 }
 

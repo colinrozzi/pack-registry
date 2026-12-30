@@ -329,6 +329,35 @@ async fn pieces_that_do_not_make_the_hash_are_refused() {
     assert_eq!((r.pack.as_str(), app.bytes(&r).await.unwrap().as_slice()), ("good", right.as_slice()));
 }
 
+/// What a release says of itself decides nothing: one from before there was a description or a time counts, and
+/// so does one that says either wrongly, as if it didn't. The same thing described differently is the same thing
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_description_and_a_time_are_told_and_decide_nothing() {
+    let me = Who::new(1);
+    let mut s = Store::default();
+    let p = s.write(&me, "", &[], PACKS);
+    let with = |version: &str, more: &str| format!("{}{more}\n[[handler]]\ndescription no\ntime 5\n", release("a", version, 1));
+    let mut x = p.clone();
+    for (version, more) in [
+        ("1", String::new()),
+        ("2", "description it counts\ntime 1766707200123\n".to_string()),
+        // no order comes of it
+        ("3", "time 1\n".to_string()),
+        ("4", format!("description {}\ntime yesterday\n", "x".repeat(201))),
+        ("5", "description a\u{1b}[2J\ntime -1\n".to_string()),
+    ] {
+        x = s.write(&me, &p, &[&x], &with(version, &more));
+    }
+    s.write(&me, &p, &[&x], &with("6", "description one\n"));
+    s.write(&me, &p, &[&x], &with("6", "description another\n"));
+
+    let (_, releases, found) = s.read(8, &["pack:a@6"]).await;
+    let said: Vec<(&str, &str, u64)> = releases[..5].iter().map(|r| (r.version.as_str(), r.description.as_str(), r.time)).collect();
+    assert_eq!(said, [("1", "", 0), ("2", "it counts", 1766707200123), ("3", "", 1), ("4", "", 0), ("5", "", 0)]);
+    assert!(releases.iter().all(|r| !r.clashes) && found[0].starts_with(NOBODY), "{releases:?} {found:?}");
+    assert_eq!(releases[5..].iter().map(|r| r.description.as_str()).collect::<BTreeSet<_>>(), ["another", "one"].into());
+}
+
 // ── tags ────────────────────────────────────────────────────────────────────
 
 fn members(keys: &[String], quorum: usize) -> String {

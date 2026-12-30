@@ -160,7 +160,9 @@ async fn one_machine_gets_what_another_released_each_under_a_keeper() {
 
     let packs = mac.json(&["new", "ours"]).await;
     let (file, manifest) = (w.file("counter.wasm", &wasm()), w.file("counter.toml", b"name = \"x\"\npackage = \"x.wasm\"\n[[handler]]\ntype = \"rpc\"\n"));
-    let released = mac.json(&["publish", &file, "--name", "counter", "--version", "1.2.0", "--manifest", &manifest]).await;
+    let released = mac.json(&["publish", &file, "--name", "counter", "--version", "1.2.0", "--manifest", &manifest, "--description", "it counts"]).await;
+    let (at, today) = (text(&released["time"]), pack_registry::when(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64).unwrap());
+    assert!(text(&released["description"]) == "it counts" && at.ends_with('Z') && at <= today.as_str() && at > "2026", "{released}");
     assert_eq!((text(&released["type"]), text(&released["manifest"]), &released["ntwk"]), ("actor", "[[handler]]\ntype = \"rpc\"\n", &packs["id"]));
     assert!(there.at("packs/bytes").read_dir().map_or(true, |mut d| d.next().is_none()), "the box has none of it yet");
 
@@ -172,6 +174,8 @@ async fn one_machine_gets_what_another_released_each_under_a_keeper() {
         }
     }
     assert_eq!(ls[0]["releases"], serde_json::json!([released]));
+    let table = there.ok(&["ls"]).await;
+    assert!(table.contains(&format!("  by {}  {}\n    it counts", &text(&released["author"])[..8], &at[..10])), "{table}");
     let to = w.at("got.wasm");
     assert_eq!(there.json(&["get", "pack:counter@1.2.0", "-o", to.to_str().unwrap()]).await, released);
     assert!(std::fs::read(&to).unwrap() == wasm(), "the same bytes");

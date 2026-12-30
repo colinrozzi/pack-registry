@@ -18,6 +18,7 @@ use theater_handler_keys::{KeysHandler, KeysHandlerConfig};
 use theater_handler_message_server::{MessageRouter, MessageServerHandler};
 use theater_handler_random::{RandomHandler, RandomHandlerConfig};
 use theater_handler_tcp::{TcpHandler, TcpHandlerConfig};
+use theater_handler_timer::{TimerHandler, TimerHandlerConfig};
 use tokio::sync::{mpsc, oneshot};
 
 const APP_WASM: &[u8] = include_bytes!("../app/target/wasm32-unknown-unknown/release/packs_app.wasm");
@@ -33,6 +34,7 @@ handler = [
     { type = "rpc" },
     { type = "message-server" },
     { type = "random" },
+    { type = "timer" },
     { type = "lifecycle" },
     { type = "runtime" },
     { type = "filesystem", path = "{home}" },
@@ -65,6 +67,7 @@ impl Host {
         registry.register(theater_handler_rpc::RpcHandler::new(commands.clone()));
         registry.register(MessageServerHandler::new(None, MessageRouter::new()));
         registry.register(RandomHandler::new(RandomHandlerConfig::default()));
+        registry.register(TimerHandler::new(TimerHandlerConfig::default()));
         registry.register(theater_handler_lifecycle::LifecycleHandler::new(commands.clone()));
         registry.register(theater_handler_filesystem::FileSystemHandler::new(files, None));
         registry.register(KeysHandler::new(KeysHandlerConfig { dir: Some(keys.path().into()) }));

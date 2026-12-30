@@ -36,6 +36,25 @@ releases another version.
 
 *Proposed in ticket t-30076e12b91d; built as it says in ticket t-4d75aa.*
 
+## What a release says of itself decides nothing
+
+A release has an optional one-line description, and every event these rules write says when: `time <ms>`, as chat's do.
+Both are its author's word. They're told to whoever asks, and what counts, the order, and whether two releases are the
+same thing are as without them.
+
+**Why:** a page for someone who wants a pack has to say what it is and when it came out. An event has no time of its own,
+and one from a node's arrival would differ from node to node; ntwk's principle is that a time enters only as an author's
+signed word. And as neither decides anything, nodes from before this judge every event alike, so `RULES` stays as it was.
+
+**So:** a release from before this has neither, and one that says either wrongly counts, as if it didn't say it. A time
+can be wrong, so nothing may come to rest on it.
+
+**Each release says its own description.** One published without a word on it repeats that of the pack's last release, so
+it's written once, and changed or dropped by saying so. The writer repeats it, not the reader: then a release is read
+alone, and two made at once leave nothing to choose between.
+
+*That there's a description and a time: asked for in ticket t-29f6679c68cb. The rest: decided in building, there.*
+
 ## A tag is an event the publisher moves, final at a quorum
 
 `<pack>:latest` is a `tag` event, by the pack's creator or a publisher of it (Colin: "named deployments like

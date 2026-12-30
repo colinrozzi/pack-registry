@@ -33,6 +33,10 @@ keys = [{keys}]
 [[handler]]
 type = "random"
 
+# the time, which an event says it was written at
+[[handler]]
+type = "timer"
+
 # its node's watch
 [[handler]]
 type = "message-server"

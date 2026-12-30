@@ -38,6 +38,7 @@ use theater_handler_rpc::RpcHandler;
 use theater_handler_runtime::{RuntimeHandler, RuntimeHostConfig};
 use theater_handler_self::{SelfHandler, SelfHostConfig};
 use theater_handler_tcp::{TcpHandler, TcpHandlerConfig};
+use theater_handler_timer::{TimerHandler, TimerHandlerConfig};
 use tokio::sync::{mpsc, oneshot};
 
 /// The root actor, built from app/
@@ -59,7 +60,7 @@ pub struct Runtime {
 /// Start a runtime: its handlers, and the packages its actors may spawn by name. With `logs`,
 /// what its actors log goes to stdout
 ///
-/// - self, rpc, message-server (`router`), random, lifecycle (watching children)
+/// - self, rpc, message-server (`router`), random, timer (the time), lifecycle (watching children)
 /// - filesystem, rooted at `home`; keys, from the folder `keys`
 /// - tcp: listening on `listen` only, connecting anywhere
 /// - runtime: spawning children, of the built-in packages ntwk-node and packs-core
@@ -74,6 +75,7 @@ pub fn start(home: &Path, keys: &Path, listen: Vec<String>, logs: bool) -> Resul
     registry.register(RpcHandler::new(tx.clone()));
     registry.register(MessageServerHandler::new(None, router.clone()));
     registry.register(RandomHandler::new(RandomHandlerConfig::default()));
+    registry.register(TimerHandler::new(TimerHandlerConfig::default()));
     registry.register(LifecycleHandler::new(tx.clone()));
     registry.register(FileSystemHandler::new(FileSystemHandlerConfig { path: Some(home.to_path_buf()), new_dir: None, allowed_commands: None }, None));
     registry.register(KeysHandler::new(KeysHandlerConfig { dir: Some(keys.to_path_buf()) }));
@@ -115,6 +117,7 @@ impl Runtime {
             HandlerConfig::unit("rpc"),
             HandlerConfig::unit("message-server"),
             HandlerConfig::unit("random"),
+            HandlerConfig::unit("timer"),
             HandlerConfig::unit("lifecycle"),
             HandlerConfig::unit("runtime"),
             HandlerConfig::new("filesystem", FileSystemHandlerConfig { path: Some(PathBuf::from(home)), new_dir: None, allowed_commands: None }),

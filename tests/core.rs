@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
-use pack_registry::{App, Options, Release};
+use pack_registry::{App, Event, Options, Release};
 use packs_bytes::{bytes, sha256, Frame, Frames, PIECE};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -63,7 +63,7 @@ fn wasm(len: usize) -> Vec<u8> {
 async fn released(app: &App, data: &[u8]) -> String {
     let p = app.start("ours", &[], 0).await.unwrap();
     until(app, &p, 1).await;
-    app.publish(&p, "counter", "1.2.0", "actor", data, "[[handler]]\ntype = \"rpc\"\n").await.unwrap();
+    app.publish(&p, "counter", "1.2.0", "actor", data, "[[handler]]\ntype = \"rpc\"\n", None).await.unwrap();
     until(app, &p, 2).await;
     p
 }
@@ -97,7 +97,7 @@ async fn a_node_gets_the_same_bytes_from_another_and_keeps_them() {
     let why = fetch(&b.app, &by_hash).await.unwrap_err();
     assert!(why.contains("5 of its 6 pieces are here"), "{why}");
     // and is got again from a peer that has it
-    assert_eq!(c.app.publish(&p, "x", "1", "actor", &data, "").await.unwrap_err(), "no such packs ntwk, or it hasn't arrived yet", "its bytes are kept, though");
+    assert_eq!(c.app.publish(&p, "x", "1", "actor", &data, "", None).await.unwrap_err(), "no such packs ntwk, or it hasn't arrived yet", "its bytes are kept, though");
     b.app.add_peer(c.app.listen()).await.unwrap();
     until(&c.app, &p, 2).await;
     assert!(fetch(&b.app, &by_hash).await.unwrap().1 == data);
@@ -253,17 +253,17 @@ async fn someone_else_follows_a_packs_ntwk_and_releases_in_it() {
     assert!(fetch(&b.app, "pack:counter@1.2.0").await.unwrap().1 == data);
 
     let module = b"(define (list . x) x)\n";
-    let why = b.app.publish(&p, "list", "1", "module", module, "").await.unwrap_err();
+    let why = b.app.publish(&p, "list", "1", "module", module, "", None).await.unwrap_err();
     assert!(why.contains(&format!("`pack-registry publisher list {}`", b.app.key())), "{why}");
     let why = b.app.publisher(&p, "list", b.app.key(), true).await.unwrap_err();
     assert!(why.contains("only ours's creator says"), "{why}");
     a.app.publisher(&p, "list", b.app.key(), true).await.unwrap();
     until(&b.app, &p, 3).await;
-    b.app.publish(&p, "list", "1", "module", module, "").await.unwrap();
+    b.app.publish(&p, "list", "1", "module", module, "", None).await.unwrap();
     until(&a.app, &p, 4).await;
     let (r, got) = fetch(&a.app, "pack:list@1").await.unwrap();
     assert_eq!((r.author.as_str(), r.kind.as_str(), got.as_slice()), (b.app.key(), "module", module.as_slice()));
-    let why = a.app.publish(&p, "list", "1", "module", b"other", "").await.unwrap_err();
+    let why = a.app.publish(&p, "list", "1", "module", b"other", "", None).await.unwrap_err();
     assert!(why.contains(&format!("released already, and a version is released once: it's pack:sha256:{}", r.hash)), "{why}");
 }
 
@@ -278,7 +278,7 @@ async fn a_node_that_stops_reading_holds_up_no_other() {
         // releases with more to them, in all, than the sockets hold
         let manifest = format!("# {}\n", "x".repeat(900 << 10));
         for n in 0..7 {
-            k.app.publish(&p, "big", &format!("1.{n}.0"), "actor", b"one", &manifest).await.unwrap();
+            k.app.publish(&p, "big", &format!("1.{n}.0"), "actor", b"one", &manifest, None).await.unwrap();
         }
         until(&k.app, &p, 9).await;
         let _stopped = stalls::stops_reading(keys.path(), k.app.listen(), before).await;
@@ -318,7 +318,7 @@ async fn nodes_of_others_take_up_the_packs_ntwk_that_names_them() {
         a.app.add_peer(b.app.listen()).await.unwrap();
     }
     let data = wasm(PIECE + 1);
-    mine.app.publish(&p, "counter", "1", "actor", &data, "").await.unwrap();
+    mine.app.publish(&p, "counter", "1", "actor", &data, "", None).await.unwrap();
     until(&mine.app, &p, 2).await;
     mine.app.tag(&p, "counter", "latest", "1").await.unwrap();
     for n in [&mine, &one, &two, &three] {
@@ -330,7 +330,7 @@ async fn nodes_of_others_take_up_the_packs_ntwk_that_names_them() {
     // one that starts again still has it, and one of the others can be away
     one.app.runtime().stop(one.app.core().await.unwrap().0).await.unwrap();
     drop(three);
-    mine.app.publish(&p, "counter", "2", "actor", &wasm(9), "").await.unwrap();
+    mine.app.publish(&p, "counter", "2", "actor", &wasm(9), "", None).await.unwrap();
     until(&mine.app, &p, 4).await;
     mine.app.tag(&p, "counter", "latest", "2").await.unwrap();
     for n in [&mine, &one, &two] {
@@ -382,4 +382,123 @@ async fn a_genesis_that_isnt_the_one_offered_names_no_one() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("not taken up: {}", n.app.status().await.unwrap());
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+/// A release has its pack's description, which stays from version to version until another is said, and the time
+/// it was written. Another node has the same of both
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_says_what_it_is_and_when() {
+    let keys = tempfile::tempdir().unwrap();
+    let (a, b) = tokio::join!(node(keys.path()), node(keys.path()));
+    let before = now();
+    let p = released(&a.app, b"one").await;
+    let mut n = 2;
+    for (pack, version, description) in [
+        ("counter", "1.3.0", Some("  It counts: 1, 2, größer ")),
+        ("other", "1", None),
+        ("counter", "1.4.0", None),
+        ("counter", "1.5.0", Some("counts")),
+        ("counter", "1.6.0", None),
+        ("counter", "1.7.0", Some("")),
+        ("counter", "1.8.0", None),
+    ] {
+        a.app.publish(&p, pack, version, "actor", b"one", "description = \"the actor's\"\n", description).await.unwrap();
+        n += 1;
+        until(&a.app, &p, n).await;
+    }
+    let after = now();
+    for no in ["two\nlines", "a\ttab", &"x".repeat(201)] {
+        let why = a.app.publish(&p, "counter", "2", "actor", b"one", "", Some(no)).await.unwrap_err();
+        assert!(why.contains("a description is one line, at most 200 bytes"), "{why}");
+    }
+
+    let all = a.app.releases(&p).await.unwrap();
+    let said: Vec<(&str, &str)> = all.iter().map(|r| (r.version.as_str(), r.description.as_str())).collect();
+    let counts = "It counts: 1, 2, größer";
+    assert_eq!(said, [("1.2.0", ""), ("1.3.0", counts), ("1.4.0", counts), ("1.5.0", "counts"), ("1.6.0", "counts"), ("1.7.0", ""), ("1.8.0", ""), ("1", "")]);
+    let times: Vec<u64> = all[..7].iter().map(|r| r.time).collect();
+    assert!(times.is_sorted() && before <= times[0] && times[6] <= after, "{before} {times:?} {after}");
+
+    b.app.add_peer(a.app.listen()).await.unwrap();
+    until(&b.app, &p, n).await;
+    assert_eq!(b.app.releases(&p).await.unwrap(), all);
+    let (r, _) = fetch(&b.app, "pack:counter@1.4.0").await.unwrap();
+    assert_eq!((r.description.as_str(), r.time), (counts, times[2]));
+}
+
+/// Every event of a ntwk, by pages of this many
+async fn events(app: &App, ntwk: &str, limit: u32) -> Vec<Event> {
+    let (mut all, mut after) = (Vec::new(), 0);
+    loop {
+        let page = app.events(ntwk, after, limit).await.unwrap();
+        assert!(page.events.len() <= limit as usize && page.last >= after, "{page:?}");
+        assert!(!page.more || !page.events.is_empty(), "more, but none of it: {page:?}");
+        after = page.last;
+        all.extend(page.events);
+        if !page.more {
+            let none = app.events(ntwk, after, limit).await.unwrap();
+            assert_eq!((none.events.len(), none.last, none.more), (0, after, false), "from the end there's nothing, until there is");
+            return all;
+        }
+    }
+}
+
+/// What was signed can be listed a page at a time: a packs ntwk's events, and what each member accepted of them
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_packs_ntwks_events_and_its_members_accepts_can_be_paged_through() {
+    let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, member) = tokio::join!(node(mine.path()), node(theirs.path()));
+    a.app.add_peer(member.app.listen()).await.unwrap();
+    let node_key = member.app.node_key(member.home.path()).await.unwrap();
+    let before = now();
+    let p = a.app.start("ours", &[node_key.clone()], 1).await.unwrap();
+    until(&a.app, &p, 1).await;
+    a.app.publisher(&p, "counter", member.app.key(), true).await.unwrap();
+    until(&a.app, &p, 2).await;
+    let release = a.app.publish(&p, "counter", "1", "actor", b"one", "[[handler]]\n", Some("counts")).await.unwrap();
+    until(&a.app, &p, 3).await;
+    a.app.tag(&p, "counter", "latest", "1").await.unwrap();
+    until_final(&a.app, &p, "1").await;
+
+    let all = events(&a.app, &p, 3).await;
+    assert_eq!(all, events(&a.app, &p, 1).await);
+    assert_eq!(all, events(&a.app, &p, 1000).await);
+    assert_eq!(all.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["packs", "publisher", "release", "tag"]);
+    assert!(all.iter().all(|e| e.author == a.app.key() && (before..=now()).contains(&e.time)), "{all:?}");
+    assert_eq!((all[0].id.as_str(), all[0].parents.len(), all[2].id.as_str(), &all[2].parents), (p.as_str(), 0, release.as_str(), &vec![all[1].id.clone()]));
+    assert!(all[2].says.starts_with("kind release\n") && all[2].says.contains("\ndescription counts\n") && all[2].says.ends_with("\n\n[[handler]]\n"), "{}", all[2].says);
+
+    let packs = a.app.ntwks().await.unwrap().remove(0);
+    assert_eq!(packs.accepting.len(), 1);
+    let accepts = events(&a.app, &packs.accepting[0], 2).await;
+    assert_eq!(accepts.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["accepting", "accept", "accept", "accept", "accept"]);
+    // an accept is of its node's key, says which event it's of, and no time
+    assert!(accepts.iter().all(|e| e.author == node_key && e.time == 0), "{accepts:?}");
+    let of: Vec<String> = accepts[1..].iter().map(|e| e.says.clone()).collect();
+    assert_eq!(of, all.iter().map(|e| format!("kind accept\nevent sha256:{}\n", e.id)).collect::<Vec<_>>());
+
+    assert!(events(&a.app, &sha256(b"no ntwk"), 9).await.is_empty());
+    let why = a.app.events("ours", 0, 9).await.unwrap_err();
+    assert!(why.contains("64 hex"), "{why}");
+}
+
+/// Events can be 1 MiB each: a page has fewer than were asked for, sooner than be too much for one answer
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_of_large_events_is_a_short_one() {
+    let keys = tempfile::tempdir().unwrap();
+    let a = node(keys.path()).await;
+    let p = released(&a.app, b"one").await;
+    let manifest = format!("# {}\n", "x".repeat(700 << 10));
+    for n in 0..3 {
+        a.app.publish(&p, "big", &n.to_string(), "actor", b"one", &manifest, None).await.unwrap();
+    }
+    until(&a.app, &p, 5).await;
+    let first = a.app.events(&p, 0, 100).await.unwrap();
+    assert!(first.more && first.events.len() < 5, "{} events", first.events.len());
+    let all = events(&a.app, &p, 100).await;
+    assert!(all.len() == 5 && all[4].says.ends_with(&manifest));
 }

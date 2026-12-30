@@ -27,7 +27,9 @@ const USAGE: &str = "usage: pack-registry keep                 a node that stays
          follow <id>                        have someone else's, by its id
          ls [<pack>]                        what's released, and its tags: final, or not
          publish <file> --name <pack> --version <version> [--manifest <toml>]
-                                            release an actor's wasm, or a .wisp module
+                 [--description <one line>]
+                                            release an actor's wasm, or a .wisp module. With no description
+                                            it keeps that of the pack's last release; an empty one drops it
          tag <pack> <tag> <version>         have pack:<pack>:<tag> name this version from now on, and wait
                                             until it's final
          get <pack:...> [-o <file>]         fetch a pack's bytes, by pack:<name>@<version>, pack:<name>:<tag>
