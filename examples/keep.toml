@@ -10,6 +10,17 @@
 #
 # or build them, in a clone of the repo: nix build .#app -o ~/.local/share/keeper/packages/packs
 # (a link, to remove before putting a release's there)
+#
+# To serve what's released to whoever has no node, over HTTP (README: Over HTTP), it takes one more file,
+#
+#   curl -fL --fail-early --remote-name-all "$from/packs-gateway.wasm" "$from/packs-gateway.wasm.sha256" && sha256sum -c packs-gateway.wasm.sha256
+#
+# which releases after v0.1.2 have, and these in place of the lines below. It serves on that address, here:
+#
+#  spawns = ["ntwk-node", "packs-core", "packs-gateway"]
+#  call = "ntwk:packs/app.setup-with-gateway"
+#  args = ["{home}/node", "{home}/bytes", "{sync}", "", { file = "ntwk-node.toml" }, "127.0.0.1:7951"]
+#  allowed_listen = ["{sync}", "127.0.0.1:7951"]
 
 [app.packs]
 # always the same, for another machine to reach through a tunnel (README: Another machine)

@@ -39,6 +39,7 @@ fn rt_stop(id: String) -> Value;
 fn monitor(subject: String) -> Result<(), String>;
 
 const CORE_MANIFEST: &str = include_str!("../../core/manifest.toml");
+const GATEWAY_MANIFEST: &str = include_str!("../../gateway/manifest.toml");
 
 
 /// The most times a child is started again before this gives up on it
@@ -48,6 +49,7 @@ const MAX_RESTARTS: u32 = 5;
 enum Kind {
     Node,
     Core,
+    Gateway,
 }
 
 /// The children's wasms, for as long as this runs: a child that ends is started again from them
@@ -67,11 +69,15 @@ struct State {
     sync: String,
     /// the name of another of your keys its core may sign with, or ""
     key: String,
+    /// where the gateway serves, or "": there's none
+    serve: String,
     node: String,
     core: String,
+    gateway: String,
     /// children this actor stopped itself: their end isn't a failure
     stopping: Vec<String>,
     restarts: u32,
+    gateway_restarts: u32,
 }
 
 static STATE: StateCell<State> = StateCell::new();
@@ -133,7 +139,11 @@ fn get(f: impl FnOnce(&State) -> String) -> String {
 fn spawn(kind: Kind, manifest: String) -> Result<String, String> {
     let init_state = Value::Option { inner_type: ValueType::U64, value: None };
     let bytes = STATE.with(|st| {
-        let wasm = st.wasms.as_ref().map(|w| if kind == Kind::Node { &w.node } else { &w.core });
+        let wasm = st.wasms.as_ref().and_then(|w| match kind {
+            Kind::Node => Some(&w.node),
+            Kind::Core => Some(&w.core),
+            Kind::Gateway => None,
+        });
         wasm.map(|w| Box::new(Value::List { elem_type: ValueType::U8, items: w.iter().map(|b| Value::U8(*b)).collect() }))
     });
     let wasm = Value::Option { inner_type: ValueType::List(Box::new(ValueType::U8)), value: bytes };
@@ -172,6 +182,17 @@ fn start_core() -> Result<String, String> {
     })
 }
 
+/// Serve what the core has to whoever asks, if there's an address to do it on
+fn start_gateway() -> Result<(), String> {
+    let (core, serve) = STATE.with(|st| (st.core.clone(), st.serve.clone()));
+    if serve.is_empty() {
+        return Ok(());
+    }
+    let id = spawn(Kind::Gateway, GATEWAY_MANIFEST.replace("{listen}", &serve))?;
+    STATE.with_mut(|st| st.gateway = id.clone());
+    call(&id, "ntwk:packs/gateway.setup", vec![s(&core), s(&serve)]).map(|_| ())
+}
+
 /// Stop a child this actor is about to replace
 fn stop(id: &str) {
     if id.is_empty() {
@@ -183,6 +204,9 @@ fn stop(id: &str) {
 
 /// A child ended: start it again, and what depends on it
 fn restart(kind: Kind) -> Result<(), String> {
+    if kind == Kind::Gateway {
+        return restart_gateway();
+    }
     let n = STATE.with_mut(|st| {
         st.restarts += 1;
         st.restarts
@@ -191,12 +215,36 @@ fn restart(kind: Kind) -> Result<(), String> {
         return Err(format!("{:?} ended, and it's been restarted {} times: not again", kind, MAX_RESTARTS));
     }
     log(format!("packs-app: the {:?} ended; starting it again", kind));
+    stop(&get(|st| st.gateway.clone()));
     if kind == Kind::Node {
         stop(&get(|st| st.core.clone()));
         start_node()?;
     }
-    STATE.with_mut(|st| st.core.clear());
-    start_core().map(|_| ())
+    STATE.with_mut(|st| {
+        st.core.clear();
+        st.gateway.clear();
+    });
+    start_core()?;
+    start_gateway()
+}
+
+/// The gateway answers anyone, so what ends it may be a stranger's doing: that's never a reason for the node and the
+/// core to go down. It has a count of its own, and after that the app goes on without it
+fn restart_gateway() -> Result<(), String> {
+    let n = STATE.with_mut(|st| {
+        st.gateway.clear();
+        st.gateway_restarts += 1;
+        st.gateway_restarts
+    });
+    if n > MAX_RESTARTS {
+        log(format!("packs-app: the gateway ended, and it's been restarted {} times: there's none until the app is started again", MAX_RESTARTS));
+    } else {
+        log("packs-app: the gateway ended; starting it again".to_string());
+        if let Err(e) = start_gateway() {
+            log(format!("packs-app: there's no gateway until the app is started again: {}", e));
+        }
+    }
+    Ok(())
 }
 
 // ── exports ─────────────────────────────────────────────────────────────────
@@ -208,19 +256,25 @@ fn init(_config: Value) -> Value {
 
 #[export(name = "ntwk:packs/app.setup")]
 fn setup(store: String, bytes: String, sync: String, key: String, node_manifest: String) -> Value {
-    set_up(store, bytes, sync, key, node_manifest, None)
+    set_up(store, bytes, sync, key, node_manifest, String::new(), None)
+}
+
+#[export(name = "ntwk:packs/app.setup-with-gateway")]
+fn setup_with_gateway(store: String, bytes: String, sync: String, key: String, node_manifest: String, serve: String) -> Value {
+    set_up(store, bytes, sync, key, node_manifest, serve, None)
 }
 
 #[export(name = "ntwk:packs/app.setup-from")]
 fn setup_from(store: String, bytes: String, sync: String, key: String, node_manifest: String, node_wasm: Vec<u8>, core_wasm: Vec<u8>) -> Value {
-    set_up(store, bytes, sync, key, node_manifest, Some(Wasms { node: node_wasm, core: core_wasm }))
+    set_up(store, bytes, sync, key, node_manifest, String::new(), Some(Wasms { node: node_wasm, core: core_wasm }))
 }
 
-fn set_up(store: String, bytes: String, sync: String, key: String, node_manifest: String, wasms: Option<Wasms>) -> Value {
+fn set_up(store: String, bytes: String, sync: String, key: String, node_manifest: String, serve: String, wasms: Option<Wasms>) -> Value {
     let r = (|| {
-        STATE.set(State { wasms, node_manifest, store, bytes, sync, key, node: String::new(), core: String::new(), stopping: Vec::new(), restarts: 0 });
+        STATE.set(State { wasms, node_manifest, store, bytes, sync, key, serve, node: String::new(), core: String::new(), gateway: String::new(), stopping: Vec::new(), restarts: 0, gateway_restarts: 0 });
         start_node()?;
         start_core()?;
+        start_gateway()?;
         Ok(Value::String(get(|st| st.core.clone())))
     })();
     answer(r, ValueType::String)
@@ -278,6 +332,8 @@ fn handle_actor_event(subject: String, event_type: String, _data: Vec<u8>) -> Va
             Some(Kind::Node)
         } else if subject == st.core {
             Some(Kind::Core)
+        } else if subject == st.gateway {
+            Some(Kind::Gateway)
         } else {
             None
         };

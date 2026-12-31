@@ -1,0 +1,23 @@
+# What the gateway runs with (the composed packs-gateway.wasm, which its host has built in as `packs-gateway`).
+# Fill in {listen}: the address it serves on. It has no keys, no files, and nowhere to connect to. Whom it may
+# call, and for what, is reads/reads.pact's to say: there's no word for that here.
+name = "packs-gateway"
+version = "0.1.0"
+package = "packs-gateway"
+
+[[handler]]
+type = "self"
+
+# to ask the core. Only the app calls it
+[[handler]]
+type = "rpc"
+callers = ["spawner"]
+
+[[handler]]
+type = "tcp"
+allowed_listen = ["{listen}"]
+allowed_connect = []
+
+# turns: a piece to each connection
+[[handler]]
+type = "timer"

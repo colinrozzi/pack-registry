@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 [ ! -e target/release ] || { echo "ci-target: there's a target/release already" >&2; exit 1; }
 
 install -Dm644 "$PACKS_APP/packs-app.wasm" app/target/wasm32-unknown-unknown/release/packs_app.wasm
-install -Dm644 -t build "$PACKS_APP/packs-core.wasm"
+install -Dm644 -t build "$PACKS_APP/packs-core.wasm" "$PACKS_APP/packs-gateway.wasm"
 mkdir -p "$CARGO_HOME"
 cp "$HOST_DEPS/config.toml" "$CARGO_HOME/"
 zstd -dc "$HOST_DEPS/target.tar.zst" | tar -C target -x
