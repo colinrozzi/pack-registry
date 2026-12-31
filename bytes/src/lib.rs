@@ -5,12 +5,20 @@
 //! sent it, and a node keeps each as a file named by its hash.
 //!
 //! Peers ask each other for pieces on the connection they sync on, in frames like ntwk-sync's
-//! (`<len>\n<payload>`). There are two, and ntwk-sync never sees them:
+//! (`<len>\n<payload>`). ntwk-sync never sees them:
 //!
 //! ```text
 //! ask <hash> <hops>       have you this piece? With hops left, a node that hasn't asks its other peers,
 //!                         with one less, before it answers
 //! bytes <hash> <data>     this is it. No data: I haven't got it
+//! ```
+//!
+//! A [store ntwk](https://github.com/colinrozzi/store-ntwk)'s node is asked in the same two, and there are two more to
+//! have it keep a pack:
+//!
+//! ```text
+//! put <hash> <size> <piece's hash> ...     I have these bytes: ask me for the pieces
+//! kept <hash>                              its answer: they're kept
 //! ```
 //!
 //! [`Frames`] takes these out of what arrives on a connection. [`Seeking`] is what a node is looking for:
@@ -85,10 +93,21 @@ pub fn bytes(hash: &str, data: &[u8]) -> Vec<u8> {
     frame(&p)
 }
 
+/// Bytes for a store to keep, by the hash of all of them, how many there are, and each piece's hash
+pub fn put(hash: &str, size: u64, pieces: &[String]) -> Vec<u8> {
+    frame(format!("put {} {} {}", hash, size, pieces.join(" ")).as_bytes())
+}
+
+pub fn kept(hash: &str) -> Vec<u8> {
+    frame(format!("kept {}", hash).as_bytes())
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Frame {
     Ask { hash: String, hops: u32 },
     Bytes { hash: String, data: Vec<u8> },
+    /// a store's word that it keeps these
+    Kept { hash: String },
     /// not one of these: ntwk-sync's to read, or to refuse
     Other(Vec<u8>),
 }
@@ -97,6 +116,10 @@ fn read(payload: &[u8]) -> Option<Frame> {
     if let Some(rest) = payload.strip_prefix(b"ask ") {
         let (hash, hops) = core::str::from_utf8(rest).ok()?.split_once(' ')?;
         return is_hash(hash).then_some(Frame::Ask { hash: hash.to_string(), hops: hops.parse().ok()? });
+    }
+    if let Some(hash) = payload.strip_prefix(b"kept ") {
+        let hash = core::str::from_utf8(hash).ok().filter(|h| is_hash(h))?;
+        return Some(Frame::Kept { hash: hash.to_string() });
     }
     let (hash, data) = payload.strip_prefix(b"bytes ")?.split_at_checked(64)?;
     let hash = core::str::from_utf8(hash).ok().filter(|h| is_hash(h))?;

@@ -71,6 +71,8 @@ struct State {
     key: String,
     /// where the gateway serves, or "": there's none
     serve: String,
+    /// where this machine's node of a store ntwk syncs, or "": there's none
+    store_ntwk: String,
     node: String,
     core: String,
     gateway: String,
@@ -176,6 +178,10 @@ fn start_core() -> Result<String, String> {
     let id = spawn(Kind::Core, CORE_MANIFEST.replace("{listen}", &sync).replace("{bytes}", &bytes).replace("{keys}", &keys))?;
     STATE.with_mut(|st| st.core = id.clone());
     let key = call(&id, "ntwk:packs/peers.setup", vec![s(&node), s(&sync)])?;
+    let store_ntwk = get(|st| st.store_ntwk.clone());
+    if !store_ntwk.is_empty() {
+        call(&id, "ntwk:packs/peers.store", vec![s(&store_ntwk)])?;
+    }
     Ok(match key {
         Value::String(k) => k,
         other => format!("{:?}", other),
@@ -256,22 +262,28 @@ fn init(_config: Value) -> Value {
 
 #[export(name = "ntwk:packs/app.setup")]
 fn setup(store: String, bytes: String, sync: String, key: String, node_manifest: String) -> Value {
-    set_up(store, bytes, sync, key, node_manifest, String::new(), None)
+    set_up(store, bytes, sync, key, node_manifest, String::new(), String::new(), None)
 }
 
 #[export(name = "ntwk:packs/app.setup-with-gateway")]
 fn setup_with_gateway(store: String, bytes: String, sync: String, key: String, node_manifest: String, serve: String) -> Value {
-    set_up(store, bytes, sync, key, node_manifest, serve, None)
+    set_up(store, bytes, sync, key, node_manifest, serve, String::new(), None)
+}
+
+#[export(name = "ntwk:packs/app.setup-with-store")]
+fn setup_with_store(store: String, bytes: String, sync: String, key: String, node_manifest: String, serve: String, store_ntwk: String) -> Value {
+    set_up(store, bytes, sync, key, node_manifest, serve, store_ntwk, None)
 }
 
 #[export(name = "ntwk:packs/app.setup-from")]
 fn setup_from(store: String, bytes: String, sync: String, key: String, node_manifest: String, node_wasm: Vec<u8>, core_wasm: Vec<u8>) -> Value {
-    set_up(store, bytes, sync, key, node_manifest, String::new(), Some(Wasms { node: node_wasm, core: core_wasm }))
+    set_up(store, bytes, sync, key, node_manifest, String::new(), String::new(), Some(Wasms { node: node_wasm, core: core_wasm }))
 }
 
-fn set_up(store: String, bytes: String, sync: String, key: String, node_manifest: String, serve: String, wasms: Option<Wasms>) -> Value {
+#[allow(clippy::too_many_arguments)]
+fn set_up(store: String, bytes: String, sync: String, key: String, node_manifest: String, serve: String, store_ntwk: String, wasms: Option<Wasms>) -> Value {
     let r = (|| {
-        STATE.set(State { wasms, node_manifest, store, bytes, sync, key, serve, node: String::new(), core: String::new(), gateway: String::new(), stopping: Vec::new(), restarts: 0, gateway_restarts: 0 });
+        STATE.set(State { wasms, node_manifest, store, bytes, sync, key, serve, store_ntwk, node: String::new(), core: String::new(), gateway: String::new(), stopping: Vec::new(), restarts: 0, gateway_restarts: 0 });
         start_node()?;
         start_core()?;
         start_gateway()?;

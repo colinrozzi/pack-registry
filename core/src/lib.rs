@@ -8,6 +8,8 @@
 //!   protocol answer.
 //! - a peer offers a ntwk that isn't here: it's asked for the genesis, and if that names this node a member, it's
 //!   followed from then on.
+//! - it's told of a store: a connection to that is its own, and ntwk-peers never hears of it. The store is asked first for a
+//!   piece, and what's released here is put in it.
 //!
 //! The protocol calls into the rules (ntwk:sync/app) while it runs: nothing here holds state
 //! across a call into another package.
@@ -23,7 +25,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use packr_guest::{export, import, pack_types, Value, ValueType};
-use packs_bytes::{ask, bytes, is_hash, sha256, Do, Frame, Frames, Hash, Offered, Seeking, PIECE};
+use packs_bytes::{ask, bytes, is_hash, put, sha256, Do, Frame, Frames, Hash, Offered, Seeking, PIECE};
 use theater_guest::StateCell;
 
 packr_guest::setup_guest!();
@@ -33,6 +35,8 @@ pack_types!(file = "core.pact");
 /// How far a peer may ask on for a piece this node wants: to its own peers. A command's node knows only
 /// this machine's, which know the others
 const HOPS: u32 = 1;
+/// How many ticks the store has to say it keeps what was put in it, until it's put again
+const PUT_AGAIN: u32 = 30;
 
 #[import(module = "theater:simple/self", name = "log")]
 fn log(msg: String);
@@ -46,6 +50,15 @@ fn register() -> Result<(), String>;
 fn fs_read(path: String) -> Value;
 #[import(module = "theater:simple/filesystem", name = "write-file-durable")]
 fn fs_write(path: String, content: Vec<u8>) -> Value;
+
+#[import(module = "theater:simple/tcp", name = "connect-async")]
+fn tcp_connect_async(address: String) -> Result<String, String>;
+#[import(module = "theater:simple/tcp", name = "set-active")]
+fn tcp_set_active(conn: String, mode: String) -> Result<(), String>;
+#[import(module = "theater:simple/tcp", name = "send")]
+fn tcp_send(conn: String, data: Vec<u8>) -> Result<u64, String>;
+#[import(module = "theater:simple/tcp", name = "close")]
+fn tcp_close(conn: String) -> Result<(), String>;
 
 #[import(module = "ntwk:packs/rules", name = "setup")]
 fn rules_setup(node: String, watcher: String) -> Result<String, String>;
@@ -116,7 +129,23 @@ fn peers_send(conn: String, data: Vec<u8>) -> Value;
 #[import(module = "ntwk:peers/connections", name = "drop")]
 fn peers_drop(conn: String, why: String) -> Value;
 
+/// This machine's node of a store ntwk
+#[derive(Default)]
+struct Store {
+    /// "": it was told of none
+    address: String,
+    /// the connection to it, and whether that's there yet
+    conn: Option<String>,
+    up: bool,
+    /// what was put, by its hash: in how many ticks to do so again, if it hasn't said it's kept
+    put: BTreeMap<String, u32>,
+    /// what it keeps, by its hash: and what can't be put, which isn't tried again
+    kept: BTreeSet<String>,
+    cannot: BTreeSet<String>,
+}
+
 struct State {
+    store: Store,
     /// what's come on each connection, and isn't a frame yet
     frames: BTreeMap<String, Frames>,
     seeking: Seeking,
@@ -209,7 +238,140 @@ fn known() -> BTreeSet<String> {
 // ── connections, which are ntwk-peers' ─────────────────────────────────────
 
 fn send(conn: &str, data: Vec<u8>) {
+    if is_store(conn) {
+        return to_store(conn, data);
+    }
     did(&peers_send(conn.to_string(), data));
+}
+
+// ── the store ───────────────────────────────────────────────────────────────
+
+/// The connection to the store, if there is one
+fn store_conn() -> Option<String> {
+    STATE.with(|st| st.store.conn.clone().filter(|_| st.store.up))
+}
+
+fn is_store(conn: &str) -> bool {
+    STATE.is_set() && STATE.with(|st| st.store.conn.as_deref() == Some(conn))
+}
+
+fn to_store(conn: &str, data: Vec<u8>) {
+    if let Err(e) = tcp_send(conn.to_string(), data) {
+        let _ = tcp_close(conn.to_string());
+        store_gone(&e);
+    }
+}
+
+/// No connection to it now: the next tick makes another. What it kept is put again then, as it may have lost it
+fn store_gone(why: &str) {
+    let (conn, address, was_up) = STATE.with_mut(|st| {
+        st.store.put.clear();
+        st.store.kept.clear();
+        (st.store.conn.take(), st.store.address.clone(), core::mem::take(&mut st.store.up))
+    });
+    if was_up {
+        log(format!("packs-core: the store at {} is gone: {}", address, why));
+    }
+    if let Some(conn) = conn {
+        forget(&conn);
+    }
+}
+
+/// Connect to the store, if this isn't, and put one more release in it. Reading a pack takes a while, so no more at once
+fn tend_store() {
+    let (address, conn) = STATE.with(|st| (st.store.address.clone(), st.store.conn.clone()));
+    if address.is_empty() {
+        return;
+    }
+    if conn.is_none() {
+        // one that isn't up is tried again, and needn't be said each time
+        if let Ok(id) = tcp_connect_async(address) {
+            STATE.with_mut(|st| st.store.conn = Some(id));
+        }
+        return;
+    }
+    let Some(conn) = store_conn() else { return };
+    STATE.with_mut(|st| {
+        st.store.put.retain(|_, ticks| {
+            *ticks -= 1;
+            *ticks > 0
+        })
+    });
+    for r in released() {
+        let hash = text(field(&r, "hash"));
+        if STATE.with(|st| st.store.kept.contains(&hash) || st.store.put.contains_key(&hash) || st.store.cannot.contains(&hash)) {
+            continue;
+        }
+        let pieces: Vec<String> = items(field(&r, "pieces")).iter().map(|p| text(Some(p))).collect();
+        if !pieces.iter().all(|p| has_piece(p)) {
+            continue;
+        }
+        match size_of(&hash, &pieces) {
+            Ok(size) => {
+                STATE.with_mut(|st| st.store.put.insert(hash.clone(), PUT_AGAIN));
+                return to_store(&conn, put(&hash, size, &pieces));
+            }
+            Err(e) => {
+                log(format!("packs-core: not putting {} in the store: {}", hash, e));
+                STATE.with_mut(|st| st.store.cannot.insert(hash));
+            }
+        }
+    }
+}
+
+/// Every release there is here
+fn released() -> Vec<Value> {
+    let ntwks = rules_ntwks();
+    let mut all = Vec::new();
+    for p in items(Some(&ntwks)) {
+        if let Value::Result { value: Ok(v), .. } = rules_releases(text(field(p, "id"))) {
+            all.extend_from_slice(items(Some(&v)));
+        }
+    }
+    all
+}
+
+/// How many bytes a pack is, if its pieces, which are here, are what a store keeps: each but the last as long as one can be,
+/// and all of them making its hash
+fn size_of(hash: &str, pieces: &[String]) -> Result<u64, String> {
+    let (mut h, mut size) = (Hash::default(), 0);
+    for (n, p) in pieces.iter().enumerate() {
+        let data = read_piece(p).ok_or_else(|| format!("piece {} is gone", p))?;
+        if data.is_empty() || data.len() < PIECE && n + 1 < pieces.len() {
+            return Err("its pieces aren't 64 KiB each".to_string());
+        }
+        size += data.len() as u64;
+        h.add(&data);
+    }
+    if h.hex() != hash {
+        return Err("its pieces don't make its hash".to_string());
+    }
+    Ok(size)
+}
+
+/// What the store said
+fn from_store(conn: &str, data: &[u8]) {
+    let frames = STATE.with_mut(|st| st.frames.get_mut(conn).map(|f| f.take(data)).unwrap_or_default());
+    for f in frames {
+        match f {
+            // a piece of what was put, or of any release. It never has this node seek: the store does that itself
+            Frame::Ask { hash, .. } => {
+                let data = if rules_naming(hash.clone()).is_empty() { None } else { read_piece(&hash) };
+                to_store(conn, bytes(&hash, &data.unwrap_or_default()));
+            }
+            Frame::Bytes { hash, data } => {
+                let todo = STATE.with_mut(|st| st.seeking.answered(conn, &hash, data));
+                do_all(todo);
+                seek();
+            }
+            Frame::Kept { hash } => STATE.with_mut(|st| {
+                st.store.put.remove(&hash);
+                st.store.kept.insert(hash);
+            }),
+            // it speaks to every connection as to a node of its own ntwk, which this isn't
+            Frame::Other(_) => {}
+        }
+    }
 }
 
 /// What ntwk-peers did: nothing more is sought from, or sent to, a connection it dropped
@@ -252,17 +414,17 @@ fn has_piece(hash: &str) -> bool {
     STATE.with(|st| st.kept.contains(hash)) || read_piece(hash).is_some()
 }
 
-/// Ask for what's wanted, and answer those whose question has come to nothing
+/// Ask for what's wanted, and answer those whose question has come to nothing. The store is asked first: it's on this machine
 fn seek() {
-    let proved = proved();
+    let (proved, store) = (proved(), store_conn());
     // looked up before: the rules aren't to be called while this holds its state
     let wanted: BTreeMap<String, Vec<String>> = STATE
         .with(|st| st.seeking.wanted())
         .into_iter()
         .map(|hash| {
             let of = rules_naming(hash.clone());
-            let peers = proved.iter().filter(|(_, ntwks)| ntwks.iter().any(|n| of.contains(n))).map(|(conn, _)| conn.clone()).collect();
-            (hash, peers)
+            let peers = proved.iter().filter(|(_, ntwks)| ntwks.iter().any(|n| of.contains(n))).map(|(conn, _)| conn.clone());
+            (hash, store.iter().cloned().chain(peers).collect())
         })
         .collect();
     let todo = STATE.with_mut(|st| st.seeking.next(|hash| wanted.get(hash).cloned().unwrap_or_default()));
@@ -272,7 +434,11 @@ fn seek() {
 fn do_all(todo: Vec<Do>) {
     for x in todo {
         match x {
-            Do::Ask { conn, hash, hops } => send(&conn, ask(&hash, hops)),
+            // the store may always ask its own peers: it never asks this node on another's behalf, so that ends
+            Do::Ask { conn, hash, hops } => {
+                let hops = if is_store(&conn) { HOPS } else { hops };
+                send(&conn, ask(&hash, hops))
+            }
             Do::Keep { hash, data } => {
                 if let Err(e) = write_piece(&hash, data) {
                     log(format!("packs-core: {}", e));
@@ -540,13 +706,21 @@ fn reached(ntwk: String, id: String, key: String) -> Value {
 #[export(name = "ntwk:packs/peers.setup")]
 fn setup(node: String, listen: String) -> Value {
     string((|| {
-        STATE.set(State { frames: BTreeMap::new(), seeking: Seeking::default(), offered: Offered::default(), kept: BTreeSet::new(), whole: BTreeMap::new(), trouble: None });
+        STATE.set(State { store: Store::default(), frames: BTreeMap::new(), seeking: Seeking::default(), offered: Offered::default(), kept: BTreeSet::new(), whole: BTreeMap::new(), trouble: None });
         register()?;
         let me = rules_setup(node, self_id())?;
         peers_setup(listen.clone())?;
         log(format!("packs-core: {} syncing on {}", &me[..8], listen));
         Ok(me)
     })())
+}
+
+#[export(name = "ntwk:packs/peers.store")]
+fn store(address: String) -> Value {
+    unit(ready().map(|_| {
+        STATE.with_mut(|st| st.store.address = address);
+        tend_store();
+    }))
 }
 
 #[export(name = "ntwk:packs/peers.add-peer")]
@@ -567,6 +741,7 @@ fn tick() -> Value {
         });
         seek();
         ask_what();
+        tend_store();
     }
     unit(Ok(()))
 }
@@ -615,6 +790,11 @@ fn status() -> Value {
             let dir = if matches!(field(p, "initiator"), Some(Value::Bool(true))) { "to" } else { "from" };
             out.push_str(&format!("peer {} {} syncing {} packs ntwks\n", dir, who, packs_of(p, &known).len()));
         }
+        STATE.with(|st| {
+            if !st.store.address.is_empty() {
+                out.push_str(&format!("store {} {}, keeps {} packs of this node's\n", st.store.address, if st.store.up { "connected" } else { "not connected" }, st.store.kept.len()));
+            }
+        });
         out
     }))
 }
@@ -650,6 +830,17 @@ fn handle_connection_transfer(conn: String) -> Value {
 
 #[export(name = "theater:simple/tcp-client.on-connect")]
 fn on_connect(conn: String, outcome: Value) -> Value {
+    if is_store(&conn) {
+        let up = matches!(outcome, Value::Result { value: Ok(_), .. });
+        match if up { tcp_set_active(conn.clone(), "active".to_string()) } else { Err("it isn't there".to_string()) } {
+            Ok(()) => STATE.with_mut(|st| {
+                st.frames.insert(conn, Frames::default());
+                st.store.up = true;
+            }),
+            Err(e) => store_gone(&e),
+        }
+        return unit(Ok(()));
+    }
     if matches!(outcome, Value::Result { value: Ok(_), .. }) {
         return opened(conn, |conn| peers_connected(conn, outcome));
     }
@@ -660,6 +851,10 @@ fn on_connect(conn: String, outcome: Value) -> Value {
 
 #[export(name = "theater:simple/tcp-client.on-data")]
 fn on_data(conn: String, data: Vec<u8>) -> Value {
+    if is_store(&conn) {
+        from_store(&conn, &data);
+        return unit(Ok(()));
+    }
     let frames = STATE.with_mut(|st| st.frames.get_mut(&conn).map(|f| f.take(&data)).unwrap_or_default());
     for f in frames {
         // whose it is, as of this frame: the last may have proved it. The protocol refuses all but the
@@ -682,6 +877,8 @@ fn on_data(conn: String, data: Vec<u8>) -> Value {
             }
             (Frame::Ask { hash, hops }, None) => did(&peers_received(conn.clone(), ask(&hash, hops))),
             (Frame::Bytes { hash, data }, None) => did(&peers_received(conn.clone(), bytes(&hash, &data))),
+            // a store's word, and a peer is none
+            (Frame::Kept { .. }, _) => {}
             (Frame::Other(raw), _) => {
                 did(&peers_received(conn.clone(), raw));
                 let new = rules_offered();
@@ -697,6 +894,11 @@ fn on_data(conn: String, data: Vec<u8>) -> Value {
 
 #[export(name = "theater:simple/tcp-client.on-close")]
 fn on_close(conn: String, _reason: String) -> Value {
+    if is_store(&conn) {
+        store_gone("it hung up");
+        seek();
+        return unit(Ok(()));
+    }
     peers_closed(conn.clone());
     forget(&conn);
     seek();

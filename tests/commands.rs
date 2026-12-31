@@ -90,11 +90,12 @@ impl Someone<'_> {
 
     /// A keeper with examples/keep.toml, but for where things are, that syncs here
     async fn keeper(&self, sync: &str) -> Kill {
-        self.keeper_with(sync, None).await
+        self.keeper_with(sync, None, None).await
     }
 
-    /// The same, and with the address of a gateway its list is changed as its comment on that says
-    async fn keeper_with(&self, sync: &str, gateway: Option<&str>) -> Kill {
+    /// The same, and with the address of a gateway its list is changed as its comment on that says; and with where a store
+    /// syncs, as its comment on that does, and store-ntwk's own example is the rest of the list
+    async fn keeper_with(&self, sync: &str, gateway: Option<&str>, store: Option<&str>) -> Kill {
         let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("no ${name}: run the tests in nix develop .#test"));
         let mut list = include_str!("../examples/keep.toml").to_string();
         for (from, to) in [
@@ -105,14 +106,37 @@ impl Someone<'_> {
             assert_eq!(list.matches(from).count(), 1, "{from}");
             list = list.replace(from, &to);
         }
-        if let Some(gateway) = gateway {
-            let said: Vec<String> = list.lines().filter_map(|l| l.strip_prefix("#  ")).filter(|l| !l.starts_with(' ')).map(str::to_string).collect();
-            assert_eq!(said.len(), 4, "{said:?}");
-            for line in said {
+        // the lines a comment has, in place of the list's own
+        let instead = |list: String, mark: &str, n: usize| {
+            let said: Vec<String> = list.lines().filter_map(|l| l.strip_prefix(mark)).filter(|l| l.contains(" = ") && !l.starts_with(' ')).map(str::to_string).collect();
+            assert_eq!(said.len(), n, "{said:?}");
+            said.into_iter().fold(list, |list, line| {
                 let key = line.split_inclusive('=').next().unwrap();
                 let old = list.lines().find(|l| l.starts_with(key)).unwrap_or_else(|| panic!("no {key}")).to_string();
-                list = list.replace(&format!("\n{old}\n"), &format!("\n{}\n", line.replace("127.0.0.1:7951", gateway)));
+                list.replace(&format!("\n{old}\n"), &format!("\n{line}\n"))
+            })
+        };
+        if gateway.is_some() {
+            list = instead(list, "#  ", 4);
+        }
+        if let Some(store) = store {
+            list = instead(list, "# ", 2).replace("\"127.0.0.1:7805\"]", &format!("\"{store}\"]"));
+            if gateway.is_none() {
+                list = list.replace("\"127.0.0.1:7951\", ", "\"\", ");
             }
+            let mut theirs = std::fs::read_to_string(env("STORE_KEEP")).unwrap();
+            for (from, to) in [
+                ("~/.local/share/keeper/packages/store/store-app.wasm\"", format!("{}/store-app.wasm\"", env("STORE_APP"))),
+                ("~/.local/share/store-ntwk\"", format!("{}\"", self.at("store").display())),
+                ("127.0.0.1:7805", store.to_string()),
+            ] {
+                assert_eq!(theirs.matches(from).count(), 1, "{from}");
+                theirs = theirs.replace(from, &to);
+            }
+            list = format!("{list}\n{theirs}");
+        }
+        if let Some(gateway) = gateway {
+            list = list.replace("127.0.0.1:7951", gateway);
         }
         assert!(!list.lines().any(|l| !l.starts_with('#') && l.contains('~')), "nothing of yours: {list}");
         std::fs::create_dir_all(self.at("")).unwrap();
@@ -352,7 +376,7 @@ async fn anyone_reads_over_http_under_a_keeper_whose_list_says_where() {
     let [near, far, gateway] = [(); 3].map(|_| ntwk_syncer::free_address().unwrap());
     std::fs::create_dir_all(mac.at("peers/packs")).unwrap();
     std::fs::write(mac.at("peers/packs/box"), format!("{far}\n")).unwrap();
-    let (m, _b) = tokio::join!(mac.keeper(&near), there.keeper_with(&far, Some(&gateway)));
+    let (m, _b) = tokio::join!(mac.keeper(&near), there.keeper_with(&far, Some(&gateway), None));
     let get = |path: &'static str| curl(&[], &gateway, path);
     let index = || async {
         let (status, head, body) = get("/index.json").await;
@@ -453,4 +477,54 @@ async fn anyone_reads_over_http_under_a_keeper_whose_list_says_where() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(last, 503);
+}
+
+impl Someone<'_> {
+    /// Run a store-ntwk command that should succeed, in this machine's store: its stdout
+    async fn store(&self, args: &[&str]) -> String {
+        let bin = std::env::var("STORE_NTWK").expect("no $STORE_NTWK: run the tests in nix develop .#test");
+        let mut c = Command::new(bin);
+        c.args(args).args(["--timeout", "120"]).env("STORE_NTWK_HOME", self.at("store"));
+        let mut c = self.env(c);
+        let o = tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap();
+        assert!(o.status.success(), "{args:?}: {o:?}");
+        out(&o)
+    }
+}
+
+/// What this is for: a pack is released on the mac, which goes away, and the gateway's machine serves it all the same,
+/// though no one had asked for it there while the mac was up. Each machine's keeper runs a store node beside the packs
+/// app, and the box's is a member. What was released before there was a store ntwk goes in it too
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_serves_what_was_released_on_a_machine_that_is_gone_under_a_keeper() {
+    let w = World::new();
+    let (mac, there) = (w.on("mac"), w.on("box"));
+    let [near, far, gateway, near_store, far_store] = [(); 5].map(|_| ntwk_syncer::free_address().unwrap());
+    for (folder, at) in [("peers/packs", &far), ("peers/store", &far_store)] {
+        std::fs::create_dir_all(mac.at(folder)).unwrap();
+        std::fs::write(mac.at(folder).join("box"), format!("{at}\n")).unwrap();
+    }
+    let (m, _b) = tokio::join!(mac.keeper_with(&near, None, Some(&near_store)), there.keeper_with(&far, Some(&gateway), Some(&far_store)));
+    mac.ok(&["new", "ours"]).await;
+    let file = w.file("counter.wasm", &wasm());
+    let released = mac.json(&["publish", &file, "--name", "counter", "--version", "1.2.0"]).await;
+
+    let member = there.store(&["me", "--node"]).await;
+    mac.store(&["new", "bytes", "--member", &member]).await;
+    let sha = text(&released["hash"]);
+    let begun = std::time::Instant::now();
+    loop {
+        let ls: Value = serde_json::from_str(&there.store(&["ls", "--json"]).await).unwrap();
+        if ls[0]["blobs"].as_array().is_some_and(|b| b.iter().any(|b| b["hash"] == *sha && b["holders"][0]["node"] == *member)) {
+            break;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(200), "{ls:#}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("in the store, and on the box: {:?}", begun.elapsed());
+    drop(m);
+    assert!(there.at("packs/bytes").read_dir().map_or(true, |mut d| d.next().is_none()), "its packs node has none of it");
+    let (status, head, body) = curl(&[], &gateway, "/pack/counter@1.2.0").await;
+    assert_eq!(status, 200, "{head}");
+    assert!(body == wasm(), "the same bytes");
 }

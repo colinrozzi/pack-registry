@@ -17,7 +17,9 @@ use std::time::Duration;
 use pack_registry::{App, Options};
 use tokio::signal::unix::{signal, SignalKind};
 
-const USAGE: &str = "usage: pack-registry keep                 a node that stays up, for the others to sync with
+const USAGE: &str = "usage: pack-registry keep [--store <address>]
+                                            a node that stays up, for the others to sync with. With where a
+                                            store-ntwk node on this machine syncs, what's released is kept in that
        pack-registry <command> [options]    one command:
          me [--node]                        your key (or with --as, that identity's), to be let publish by;
                                             with --node, that of the node that stays up here, to be a member by
@@ -54,7 +56,7 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
     match args.as_slice() {
-        ["keep"] => match keep().await {
+        ["keep", store @ ..] if matches!(store, [] | ["--store", _]) => match keep(store.get(1).copied().unwrap_or("")).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("pack-registry: {e}");
@@ -74,9 +76,9 @@ async fn main() -> ExitCode {
 }
 
 /// A node and core, up until this is stopped
-async fn keep() -> Result<(), String> {
+async fn keep(store: &str) -> Result<(), String> {
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
-    let app = App::run(Options::new(home(), ntwk_syncer::free_address()?)).await?;
+    let app = App::run(Options { store: store.to_string(), ..Options::new(home(), ntwk_syncer::free_address()?) }).await?;
     println!("pack-registry keep: syncing on {} (you are {}; data in {})", app.listen(), &app.key()[..16], home().display());
     let gone = async {
         // the root starts its core again if that ends: it's over only if it can't
