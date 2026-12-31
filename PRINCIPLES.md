@@ -268,3 +268,28 @@ doesn't run `build.sh`, which is for working here. A cache that's down or refuse
 doesn't fail it.
 
 *Compile each thing once: asked for in ticket t-980a69b23f45. How: decided in building, there.*
+
+## CI releases packs with a key of its own
+
+A pushed tag has CI release the real packs in the packs ntwk, signed with a key that's only CI's, not `ntwk-me`. It's made
+on the box and kept as a GitHub secret of this repo. The key is never printed or committed.
+
+*Yes to a CI publisher key, separate from `ntwk-me`: Colin, 2026-12-31 (ticket t-1e9340b95f26).*
+
+Decided in building, there:
+
+- **The rules are as they were.** A creator lets a key release a pack with a `publisher` event, so a second key takes one of
+  those for each pack, and no new kind of event or version of `RULES`. `remove` takes it back. CI's key can release
+  the packs it was let, and nothing else: it can't let others. It could move those packs' tags too, as any publisher can.
+- **CI moves no tag.** A release changes nothing for who runs a pack, and `latest` does. So a person moves it.
+- **CI's node reaches one that stays up through an ssh tunnel**, with an ssh key that can only do that. The nodes listen
+  on their own machines only, and their connections aren't encrypted. Opening one's port to the internet for this would be
+  a larger change than one key in one `authorized_keys`.
+- **It's done when the gateway serves the bytes**, not when the event is written. CI's machine is gone a minute later, and a
+  release whose bytes nobody has can't be written again. The gateway's node keeps what it fetches.
+- **Releasing the same thing again writes nothing, and isn't an error.** It keeps the bytes for others to fetch, so a job
+  that failed half way is run again. Other bytes or another manifest under a version that's released are refused, as before.
+- **A pack from a repo without releases has its commit in its version**, `0.1.0+<commit>`, as its Cargo.toml's version
+  stays the same while it changes, and a version is released once.
+- **A root's release has the grants its examples/keep.toml has.** A child's (`packs-core`, ...) has none: the root that
+  spawns it says what it gets.

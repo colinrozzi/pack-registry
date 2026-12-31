@@ -3,8 +3,9 @@ name: release
 # A pushed tag, vX.Y.Z, puts what a keeper needs to run the packs app on a GitHub release of that name, each
 # file with its .sha256: packs-app.wasm, packs-core.wasm, packs-gateway.wasm, ntwk-node.wasm and ntwk-node.toml. They're the same for
 # every platform. It's made last, from the very files that were tested, when all the tests pass.
+# Then those packs, and tickets', are released in the packs ntwk (.#packs), with a key that's only CI's.
 #
-# A pull request does all of that but the release, with the files as the run's artifact.
+# A pull request does all of that but the two releases, with the files as the run's artifact.
 on:
   push:
     tags: ["v*"]
@@ -45,6 +46,17 @@ jobs:
       - run: cd bytes && nix develop .. -c cargo test
       - name: The files, installed as examples/keep.toml says, under a keeper
         run: nix develop .#ci -c tests/release.sh result
+      - name: What's released in the packs ntwk, and what does it
+        run: |
+          nix build .#packs -o packs
+          mkdir to-publish
+          cp -rL packs to-publish/packs
+          cp target/release/pack-registry to-publish/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: to-publish
+          path: to-publish/
+          if-no-files-found: error
 
   release:
     needs: test
@@ -66,3 +78,50 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
             --notes "The packs app for a keeper, built from $GITHUB_SHA. To run it: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/examples/keep.toml" \
             ./*
+
+  # The same packs, and tickets', in the packs ntwk, with CI's own key: README, Releasing. After the release, which is
+  # what a machine needs before it can get anything from there. If it fails, run it again: what's released stays so
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    env:
+      # `packs`, at https://packs.colinrozzi.com/index.json
+      PACKS: b7ddf77e0a2c9a6acd6ed0a6283aaa4da2d4a55c8f54c8b472f348685ff688d9
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nix
+        with:
+          cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: to-publish
+          path: to-publish
+      - name: The key, and a tunnel to a node that stays up
+        env:
+          PUBLISHER_KEY: ${{ secrets.PACKS_PUBLISHER_KEY }}
+          SSH_KEY: ${{ secrets.PACKS_SSH_KEY }}
+          SSH_TO: ${{ vars.PACKS_SSH_TO }}
+          KNOWN_HOSTS: ${{ vars.PACKS_SSH_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/keys" "$RUNNER_TEMP/peers/packs"
+          # with no key there, the node would make one, and be nobody
+          printf '%s' "$PUBLISHER_KEY" | tr -d '[:space:]' > "$RUNNER_TEMP/keys/ntwk-me.key"
+          grep -qxE '[0-9a-f]{64}' "$RUNNER_TEMP/keys/ntwk-me.key" || { echo "::error::PACKS_PUBLISHER_KEY isn't an ed25519 seed, 64 hex"; exit 1; }
+          [ -n "$SSH_KEY" ] && [ -n "$SSH_TO" ] && [ -n "$KNOWN_HOSTS" ] || { echo "::error::PACKS_SSH_KEY, PACKS_SSH_TO or PACKS_SSH_KNOWN_HOSTS isn't set"; exit 1; }
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          ssh -f -N -i "$RUNNER_TEMP/ssh" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+            -L 127.0.0.1:7904:127.0.0.1:7804 "$SSH_TO"
+          echo 127.0.0.1:7904 > "$RUNNER_TEMP/peers/packs/there"
+      - name: Publish
+        run: |
+          chmod +x to-publish/pack-registry
+          export PACK_REGISTRY=$PWD/to-publish/pack-registry PACK_REGISTRY_HOME=$RUNNER_TEMP/home
+          export NTWK_KEYS=$RUNNER_TEMP/keys NTWK_PEERS=$RUNNER_TEMP/peers
+          # in the shell it was built in, for the libraries it's linked with
+          nix develop -c tools/publish.sh to-publish/packs "$PACKS" https://packs.colinrozzi.com
+      - name: Leave no key behind
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/keys" "$RUNNER_TEMP/ssh"

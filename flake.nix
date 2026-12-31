@@ -11,9 +11,12 @@
 
     # What runs the app on a machine: only the tests use it
     keeper.url = "github:colinrozzi/keeper";
+
+    # An app of its own, whose packs CI releases with ours (.#packs): `nix flake update tickets` takes the newest
+    tickets.url = "github:colinrozzi/ntwk-tickets";
   };
 
-  outputs = { self, nixpkgs, ntwk, keeper, ... }:
+  outputs = { self, nixpkgs, ntwk, keeper, tickets, ... }:
     let
       inherit (nixpkgs) lib;
       eachSystem = f: lib.genAttrs (lib.attrNames ntwk.packages) (system:
@@ -34,7 +37,7 @@
       vendored = lockFile: { inherit lockFile; allowBuiltinFetchGit = true; };
     in
     {
-      packages = eachSystem (pkgs: ntwkPkgs: _:
+      packages = eachSystem (pkgs: ntwkPkgs: system:
         let
           # One of the actors, built as build.sh does. The core's and the gateway's manifests are for the root, which has them
           # built in; bytes/ is for the core
@@ -136,6 +139,39 @@
             for f in *; do sha256sum $f > $f.sha256; done
           '';
 
+          # What CI releases in the packs ntwk (tools/publish.sh): for each pack a folder, <name>@<version>, with
+          # its pack.wasm, a description, and a manifest.toml if it has one. A version is released once, so what
+          # isn't this repo's, or has no releases of its own, has its commit in its version. Another app's packs
+          # are one more line, and an input
+          packs =
+            let
+              toml = pkgs.formats.toml { };
+              ours = (lib.importTOML ./Cargo.toml).package.version;
+              of = src: file: "${(lib.importTOML "${src}/${file}").package.version}+${lib.substring 0 12 (src.rev or "local")}";
+              # what an app's root is granted, as its examples/keep.toml has it
+              grants = src: name: toml.generate "manifest.toml"
+                { inherit ((lib.importTOML "${src}/examples/keep.toml").app.${name}) permission_policy handler; };
+              pack = dir: name: version: description: manifest: ''
+                install -Dm644 ${dir}/${name}.wasm "$out/${name}@${version}/pack.wasm"
+                echo ${lib.escapeShellArg description} > "$out/${name}@${version}/description"
+              '' + lib.optionalString (manifest != null) ''
+                install -Dm644 ${manifest} "$out/${name}@${version}/manifest.toml"
+              '';
+              node = dir: src: pack dir "ntwk-node" (of src "node/Cargo.toml") "ntwk's node: a store of signed events" "${dir}/ntwk-node.toml";
+              tickets-app = tickets.packages.${system}.app;
+              tickets-version = of tickets "Cargo.toml";
+            in
+            pkgs.runCommand "packs" { } (
+              node app ntwk
+              + pack app "packs-app" ours "pack-registry's root: spawns its node and packs-core" (grants ./. "packs")
+              + pack app "packs-core" ours "pack-registry's core: releases, tags, and packs' bytes" null
+              + pack app "packs-gateway" ours "serves what a packs node has over HTTP, read-only" null
+              # the node its app is built with: the same pack as ours, if that's the same ntwk
+              + node tickets-app tickets.inputs.ntwk
+              + pack tickets-app "tickets-app" tickets-version "ntwk-tickets' root: spawns its node and tickets-core" (grants tickets "tickets")
+              + pack tickets-app "tickets-core" tickets-version "ntwk-tickets' core: tickets and projects" null
+            );
+
           default =
             if mismatch != "" then throw mismatch else
             pkgs.rustPlatform.buildRustPackage {
@@ -178,10 +214,11 @@
           # what build.sh needs
           default = shell { };
 
-          # and what the tests need besides: a keeper, and the app for it, as nix builds it from here
+          # and what the tests need besides: a keeper, the app for it, and what CI releases, as nix builds them from here
           test = shell {
             KEEPER = lib.getExe keeper.packages.${system}.default;
             PACKS_APP = "${self.packages.${system}.app}";
+            PACKS = "${self.packages.${system}.packs}";
           };
 
           # and what CI compiles with: tools/ci-target.sh puts the host's dependencies, compiled, in target/, and

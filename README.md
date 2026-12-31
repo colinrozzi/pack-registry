@@ -34,8 +34,9 @@ This is step 1. Not yet: a keeper's list, `require` and `spawn-actor` taking `pa
 A pack goes by `pack:<name>@<version>`, by a tag, `pack:<name>:<tag>`, or by its bytes, whoever released them:
 `pack:sha256:<hex>`. Names, versions and tags are letters, digits and `. _ - +`, at most 64.
 
-- **A version is released once.** If one was released as two different things at the same
-  moment, by nodes that couldn't know of each other, it's an error to get it, which lists them by their hashes.
+- **A version is released once.** `publish` of the same thing again writes nothing, and answers what there is. If a
+  version was released as two different things at the same moment, by nodes that couldn't know of each other, it's an
+  error to get it, which lists them by their hashes.
 - **A manifest** is the actor's Theater manifest, for the grants it needs. Its `name`, `version` and `package` are left
   out of the release, which says them. `ls --json` and `get --json` show it.
 - **A description** is one line on what the pack is, at most 200 bytes. Say it once: the next versions have it too,
@@ -203,6 +204,7 @@ src/     the host: runtime.rs (the runtime and the root), lib.rs (App: running i
 tests/   rules.rs, what counts and what's final, in several orders; core.rs, apps syncing, and peers that lie;
          commands.rs, the binary's commands, two keepers, one that serves over HTTP, and three nodes that are a quorum; app.rs, the app from its wasms;
          release.sh, a release's files, got as examples/keep.toml says, under a keeper
+tools/   publish.sh, CI's releases in the packs ntwk; and what building takes
 ```
 
 The events' bodies, and which of them count, are in [rules/rules.pact](rules/rules.pact); how bytes travel is in
@@ -262,9 +264,52 @@ the release. A pull request does all but the release. The last of the tests, her
 nix build .#release && nix develop .#test -c tests/release.sh result
 ```
 
+### Into the packs ntwk
+
+After that it releases the packs themselves, in the packs ntwk that packs.colinrozzi.com serves, with a key that's only
+CI's: `packs-app`, `packs-core` and `packs-gateway` at this repo's version, and `ntwk-node`, `tickets-app` and
+`tickets-core` at the commits flake.lock has, as `0.1.0+<commit>`. `nix build .#packs` makes them, and
+[tools/publish.sh](tools/publish.sh) releases them. It ends well once that gateway serves each one, so its node has the bytes when
+CI's is gone. If it fails, run that job again: what's released already is only offered again.
+
+- **Newer tickets:** `nix flake update tickets`. Another app is an input and a few lines of `packs` in flake.nix, and the
+  creator lets CI's key release its packs.
+- **No tag is moved.** `latest` is yours to move: `pack-registry tag packs-app latest <version>`.
+
+It takes four settings of this repo on GitHub, and two things elsewhere:
+
+| | |
+|---|---|
+| secret `PACKS_PUBLISHER_KEY` | CI's key: an ed25519 seed, 64 lowercase hex, as the `<name>.key` files in ntwk's key folder are |
+| secret `PACKS_SSH_KEY` | an OpenSSH private key without a passphrase, for the tunnel only (Another machine, above) |
+| variable `PACKS_SSH_TO` | `<user>@<host>` of a machine whose packs node syncs on 127.0.0.1:7804: best the one that serves packs.colinrozzi.com |
+| variable `PACKS_SSH_KNOWN_HOSTS` | that host's `known_hosts` line, taken where you trust it, not from CI |
+
+```sh
+# CI's key: made in a folder of its own, and never shown. It prints the public one
+d=$(mktemp -d)
+NTWK_KEYS=$d/keys NTWK_PEERS=$d/peers PACK_REGISTRY_HOME=$d/home pack-registry me
+gh secret set PACKS_PUBLISHER_KEY -R colinrozzi/pack-registry < $d/keys/ntwk-me.key
+# the tunnel's
+ssh-keygen -q -t ed25519 -N '' -C pack-registry-ci -f $d/ssh
+gh secret set PACKS_SSH_KEY -R colinrozzi/pack-registry < $d/ssh
+cat $d/ssh.pub
+rm -r $d
+
+# there, in that user's authorized_keys: it can reach the packs node, and nothing else
+restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:7804",permitlisten="127.0.0.1:1" ssh-ed25519 AAAA... pack-registry-ci
+
+# as the packs ntwk's creator, once
+for p in packs-app packs-core packs-gateway ntwk-node tickets-app tickets-core; do
+    pack-registry publisher $p <CI's public key>
+done
+```
+
+`pack-registry remove <pack> <key>` takes that back.
+
 ## Not yet
 
-- Steps 2 and 3: `pack:` names in a keeper's list, `require` and `spawn-actor`; and a first real release.
+- Steps 2 and 3: `pack:` names in a keeper's list, `require` and `spawn-actor`.
 - Deleting bytes no one needs any more.
 - A key that was stolen can sign a release that doesn't follow its removal, and it counts. `pack:sha256:` isn't
   affected. Refusing one takes nodes that agree: the members could, as they do on tags.

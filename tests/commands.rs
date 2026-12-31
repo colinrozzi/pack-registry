@@ -229,7 +229,12 @@ async fn a_creator_lets_a_runner_release_a_pack_and_no_longer() {
     me.ok(&words[1..]).await;
     let o = publish("1", &["--as", "runner"]).await;
     assert!(o.status.success(), "{o:?}");
-    let again = publish("1", &[]).await;
+    // the same thing again is released already: nothing to write. Something else can't be
+    let before = me.json(&["ls"]).await;
+    let o = publish("1", &[]).await;
+    assert!(o.status.success() && me.json(&["ls"]).await == before, "{o:?}");
+    let other = w.file("other.wisp", b"(define (list . x) (list x))\n");
+    let again = me.cmd(&["publish", &other, "--name", "list", "--version", "1"]).await;
     assert!(err(&again).contains("released already"), "{again:?}");
     let ls = me.ok(&["ls", "list"]).await;
     assert!(ls.contains("pack:list@1  module  pack:sha256:") && ls.contains(&format!("publisher of list: {runner}")), "{ls}");
@@ -453,4 +458,66 @@ async fn anyone_reads_over_http_under_a_keeper_whose_list_says_where() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(last, 503);
+}
+
+/// CI's part of a release, tools/publish.sh, with what it releases: a machine that's there for a minute, with a key of
+/// its own and a tunnel to the box. The box's creator lets that key, pack by pack, and the packs outlive the machine
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_releases_the_packs_with_a_key_of_its_own() {
+    let w = World::new();
+    let there = w.on("box");
+    let [far, gateway] = [(); 2].map(|_| ntwk_syncer::free_address().unwrap());
+    let _b = there.keeper_with(&far, Some(&gateway)).await;
+    let ours = there.json(&["new", "ours"]).await;
+    let packs = PathBuf::from(std::env::var("PACKS").expect("no $PACKS: run the tests in nix develop .#test"));
+    let mut names: Vec<String> = packs.read_dir().unwrap().map(|d| d.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+
+    // each run on a machine that has only the key, and the tunnel
+    let run = |machine: &'static str| {
+        let ci = Someone { keys: "ci", ..w.on(machine) };
+        std::fs::create_dir_all(ci.at("peers/packs")).unwrap();
+        std::fs::write(ci.at("peers/packs/box"), &far).unwrap();
+        let mut c = Command::new("tools/publish.sh");
+        c.arg(&packs).args([text(&ours["id"]), &format!("http://{gateway}")]).env("PACK_REGISTRY", env!("CARGO_BIN_EXE_pack-registry"));
+        let c = ci.env(c).spawn().unwrap();
+        async move { tokio::task::spawn_blocking(move || c.wait_with_output().unwrap()).await.unwrap() }
+    };
+
+    // not let yet: it says what the creator is to run, for all of them
+    let o = run("first").await;
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let said = err(&o);
+    let lets: Vec<Vec<&str>> = said.split('`').filter(|s| s.starts_with("pack-registry publisher ")).map(|s| s.split(' ').skip(1).collect()).collect();
+    assert_eq!(lets.len(), names.len(), "{said}");
+    let key = Someone { keys: "ci", ..w.on("first") }.ok(&["me"]).await;
+    assert!(lets.iter().all(|l| l[2] == key) && key != there.ok(&["me"]).await, "{said}");
+    assert_eq!(there.json(&["ls"]).await[0]["releases"], serde_json::json!([]));
+    // each command is a process that's started here, so they run at once
+    let letting: Vec<_> = lets.iter().map(|l| there.cmd(l)).collect();
+    for l in letting {
+        let o = l.await;
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    let o = run("second").await;
+    assert!(o.status.success(), "{o:?}");
+    let ls = there.json(&["ls"]).await;
+    let releases = ls[0]["releases"].as_array().unwrap();
+    let mut released: Vec<String> = releases.iter().map(|r| format!("{}@{}", text(&r["pack"]), text(&r["version"]))).collect();
+    released.sort();
+    assert_eq!(released, names);
+    assert!(releases.iter().all(|r| r["author"] == key.as_str() && !text(&r["description"]).is_empty()), "{ls}");
+    let app = releases.iter().find(|r| r["pack"] == "packs-app").unwrap();
+    assert!(text(&app["manifest"]).contains("[permission_policy.runtime]") && text(&app["manifest"]).contains("\"{sync}\""), "{app}");
+
+    // its machine is gone, and the box has them. Another run writes nothing
+    let getting: Vec<_> = names.iter().map(|n| (n, w.at(n), there.cmd(&["get", &format!("pack:{n}"), "-o", w.at(n).to_str().unwrap()]))).collect();
+    for (n, to, got) in getting {
+        let o = got.await;
+        assert!(o.status.success() && std::fs::read(&to).unwrap() == std::fs::read(packs.join(n).join("pack.wasm")).unwrap(), "{n}: {o:?}");
+    }
+    let o = run("third").await;
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(there.json(&["ls"]).await, ls);
 }
