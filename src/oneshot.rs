@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use pack_registry::names::find_ntwk;
 use pack_registry::{when, App, Identity, Options, Packs, Release, Tag, UNLISTED};
+use packs_bytes::sha256;
 use tokio::time::sleep;
 
 use crate::{home, USAGE};
@@ -205,6 +206,12 @@ async fn run(command: &str, args: &Args, waiting: &RefCell<String>) -> Result<()
     if let Some(pack) = pack {
         let (name, version) = (args.name.as_deref().unwrap_or(""), args.version.as_deref().unwrap_or(""));
         now("keeping its bytes here".to_string());
+        // so already: nothing to write. But its bytes may be on no node that's up, so they're kept here all the same
+        let is = app.releases(&packs.id).await?.into_iter().find(|r| (r.pack.as_str(), r.version.as_str()) == (name, version) && !r.clashes);
+        if let Some(r) = is.filter(|r| (r.kind.as_str(), &r.hash, &r.manifest) == (pack.kind, &sha256(&pack.data), &pack.manifest)) {
+            app.keep(&pack.data).await?;
+            return print(args.json, &r, || print_release(&r)).map_err(Failed::from);
+        }
         let id = app.publish(&packs.id, name, version, pack.kind, &pack.data, &pack.manifest, args.description.as_deref()).await?;
         reached(&app, &packs.id, &id, None, now).await?;
         let r = app.releases(&packs.id).await?.into_iter().find(|r| r.id == id).ok_or("it's written, but doesn't count: this version was released, or you were removed, at the same moment".to_string())?;

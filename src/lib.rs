@@ -426,14 +426,20 @@ impl App {
         self.call(if may { "publisher" } else { "remove" }, vec![s(ntwk), s(pack), s(key), self.writes_with()]).await.map(text)
     }
 
+    /// Keep a pack's bytes here, for whoever asks for them. Answers the hash of each piece
+    pub async fn keep(&self, data: &[u8]) -> Result<Vec<String>, String> {
+        let mut pieces = Vec::new();
+        for piece in data.chunks(PIECE) {
+            pieces.push(text(self.call("keep", vec![Value::Bytes(piece.to_vec())]).await?));
+        }
+        Ok(pieces)
+    }
+
     /// Release a pack: keep its bytes here, and write the event. Answers its id. Without a `description` it has the
     /// one of the pack's last release, and with "" none
     #[allow(clippy::too_many_arguments)]
     pub async fn publish(&self, ntwk: &str, pack: &str, version: &str, kind: &str, data: &[u8], manifest: &str, description: Option<&str>) -> Result<String, String> {
-        let mut pieces = Vec::new();
-        for piece in data.chunks(PIECE) {
-            pieces.push(s(&text(self.call("keep", vec![Value::Bytes(piece.to_vec())]).await?)));
-        }
+        let pieces = self.keep(data).await?.iter().map(|p| s(p)).collect();
         let description = Value::Option { inner_type: ValueType::String, value: description.map(|d| Box::new(s(d))) };
         self.call("release", vec![s(ntwk), s(pack), s(version), s(kind), list(ValueType::String, pieces), s(manifest), description, self.writes_with()]).await.map(text)
     }
