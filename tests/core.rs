@@ -21,7 +21,7 @@ struct Node {
 /// An app, its keys in `keys`, listed nowhere
 async fn node(keys: &Path) -> Node {
     let home = tempfile::tempdir().unwrap();
-    let opts = Options { home: home.path().to_path_buf(), keys: keys.to_path_buf(), sync: ntwk_syncer::free_address().unwrap(), peers_dir: None, identity: None };
+    let opts = Options { home: home.path().to_path_buf(), keys: keys.to_path_buf(), sync: ntwk_syncer::free_address().unwrap(), peers_dir: None, identity: None, store: String::new() };
     Node { app: App::run(opts).await.unwrap(), home }
 }
 
@@ -161,7 +161,7 @@ async fn liar(ntwk: &str, lies: fn(&str) -> Vec<u8>) -> (String, Arc<Mutex<BTree
                             bytes(&hash, &lies(&hash))
                         }
                         Frame::Other(raw) => sync.receive(&mut app, "c", &raw).send.into_iter().flat_map(|(_, out)| out).collect(),
-                        Frame::Bytes { .. } => vec![],
+                        Frame::Bytes { .. } | Frame::Kept { .. } => vec![],
                     };
                     if c.write_all(&out).await.is_err() {
                         break;
@@ -501,4 +501,73 @@ async fn a_page_of_large_events_is_a_short_one() {
     assert!(first.more && first.events.len() < 5, "{} events", first.events.len());
     let all = events(&a.app, &p, 100).await;
     assert!(all.len() == 5 && all[4].says.ends_with(&manifest));
+}
+
+/// The next of what a node says to its store
+async fn said(c: &mut tokio::net::TcpStream, frames: &mut Frames, waiting: &mut Vec<Frame>) -> Frame {
+    let mut buf = vec![0; 65536];
+    while waiting.is_empty() {
+        let n = tokio::time::timeout(Duration::from_secs(60), c.read(&mut buf)).await.expect("a word").unwrap();
+        assert!(n > 0, "it hung up");
+        waiting.extend(frames.take(&buf[..n]));
+    }
+    waiting.remove(0)
+}
+
+/// A store, as a node is told of one: it's given what's released here, whenever it was, and again when it comes back, as
+/// it may be another by then. It's asked first for what isn't here, and trusted no more than a peer
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_is_given_what_is_released_and_asked_for_the_rest() {
+    let keys = tempfile::tempdir().unwrap();
+    let at = ntwk_syncer::free_address().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let opts = Options { keys: keys.path().into(), peers_dir: None, store: at.clone(), ..Options::new(home.path(), ntwk_syncer::free_address().unwrap()) };
+    let (a, b) = tokio::join!(async { App::run(opts).await.unwrap() }, node(keys.path()));
+    // released while it's down
+    let data = wasm(2 * PIECE + 9);
+    let p = released(&a, &data).await;
+    let pieces: Vec<String> = data.chunks(PIECE).map(sha256).collect();
+    let want = format!("put {} {} {}", sha256(&data), data.len(), pieces.join(" "));
+
+    let listener = tokio::net::TcpListener::bind(&at).await.unwrap();
+    for _ in 0..2 {
+        let (mut c, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await.unwrap().unwrap();
+        let (mut frames, mut waiting) = (Frames::default(), Vec::new());
+        let Frame::Other(raw) = said(&mut c, &mut frames, &mut waiting).await else { panic!("no put") };
+        assert_eq!(String::from_utf8_lossy(&raw), format!("{}\n{want}", want.len()));
+        c.write_all(&packs_bytes::ask(&pieces[1], 1)).await.unwrap();
+        assert_eq!(said(&mut c, &mut frames, &mut waiting).await, Frame::Bytes { hash: pieces[1].clone(), data: data[PIECE..2 * PIECE].to_vec() });
+        // only what a release names
+        let other = sha256(b"other");
+        c.write_all(&packs_bytes::ask(&other, 1)).await.unwrap();
+        assert_eq!(said(&mut c, &mut frames, &mut waiting).await, Frame::Bytes { hash: other, data: vec![] });
+        c.write_all(&packs_bytes::kept(&sha256(&data))).await.unwrap();
+        for n in 0.. {
+            if a.status().await.unwrap().contains(&format!("store {at} connected, keeps 1 packs")) {
+                break;
+            }
+            assert!(n < 100, "{}", a.status().await.unwrap());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // what's released elsewhere is asked of it first. It says something else, and a peer has the right bytes
+    b.app.add_peer(a.listen()).await.unwrap();
+    until(&b.app, &p, 2).await;
+    let more = wasm(PIECE - 1);
+    b.app.publish(&p, "more", "1", "actor", &more, "", None).await.unwrap();
+    until(&a, &p, 3).await;
+    let (mut c, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await.unwrap().unwrap();
+    let store = tokio::spawn(async move {
+        let (mut frames, mut waiting) = (Frames::default(), Vec::new());
+        loop {
+            if let Frame::Ask { hash, hops } = said(&mut c, &mut frames, &mut waiting).await {
+                c.write_all(&bytes(&hash, b"something else")).await.unwrap();
+                return (hash, hops, c);
+            }
+        }
+    });
+    assert!(fetch(&a, "pack:more@1").await.unwrap().1 == more);
+    let (hash, hops, _c) = store.await.unwrap();
+    assert_eq!((hash, hops), (sha256(&more), 1), "it may ask its own peers");
 }

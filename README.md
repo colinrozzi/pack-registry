@@ -29,7 +29,7 @@ This is step 1. Not yet: a keeper's list, `require` and `spawn-actor` taking `pa
 | `get <pack:...> [-o <file>]` | fetch a pack's bytes, and write them to a file. Without `-o` they're only kept here |
 | `publisher <pack> <key>` | as its creator, let a key release a pack |
 | `remove <pack> <key>` | and no longer |
-| `keep` | stay up, for the others to sync with |
+| `keep [--store <address>]` | stay up, for the others to sync with. With a store node's address, what's released is kept in that (below) |
 
 A pack goes by `pack:<name>@<version>`, by a tag, `pack:<name>:<tag>`, or by its bytes, whoever released them:
 `pack:sha256:<hex>`. Names, versions and tags are letters, digits and `. _ - +`, at most 64.
@@ -54,7 +54,8 @@ Each command is a node of its own for a moment: it catches up with the nodes it 
 until another node has what it wrote, and exits.
 
 **Where the bytes are:** in `~/.local/share/pack-registry/bytes`, which every node on this machine shares. What
-you publish is only there until someone gets it, so a node has to be up on this machine for others to. Nothing is
+you publish is only there until someone gets it, so a node has to be up on this machine for others to, or it has to go in a
+store (below). Nothing is
 deleted from it yet.
 
 ### Tags
@@ -137,6 +138,27 @@ runs one more actor, `packs-gateway`, which answers anyone, with whatever its no
 plain HTTP/1.1 and one request a connection: have it listen on this machine only, and put something in front that does TLS,
 and waits for slow clients' requests (Caddy does both). Off, unless the list says it.
 
+### Kept on more than one machine
+
+A pack's bytes are where it was released, and where someone got it. For them to be had when those are off, the app gives them
+to a node of a [store ntwk](https://github.com/colinrozzi/store-ntwk) on the same machine, which has them kept on n of its
+members, and asks that node first for what it hasn't got. So the gateway serves what's released anywhere.
+
+A machine's list needs two things, and a release after v0.1.3:
+
+- store-ntwk's app, by its own [examples/keep.toml](https://github.com/colinrozzi/store-ntwk/blob/main/examples/keep.toml).
+  Both apps have to be built with the same ntwk, as one keeper has one `ntwk-node`.
+- in this app's part, `call = "ntwk:packs/app.setup-with-store"`, whose last argument is where that one syncs
+  (`127.0.0.1:7805`). [examples/keep.toml](examples/keep.toml) has the lines. Without a keeper: `pack-registry keep --store
+  127.0.0.1:7805`.
+
+And once, on one of them: `store-ntwk new <name> --member <key>...`, with the key of each machine's store node, which
+`store-ntwk me --node` says there. A machine that comes and goes needn't be a member, but has to run both, for what's released
+on it to go in the store. Every release whose bytes a node has goes in, those from before too, one each few seconds;
+until there's a store ntwk it tries again each minute.
+
+If the store node is down, everything is as without one. The bytes stay in this app's folder too.
+
 ### Another machine
 
 Nodes find each other in a folder, `$NTWK_PEERS/packs` (`~/.local/share/ntwk/peers/packs`): each file in it is an
@@ -193,7 +215,7 @@ packs-app                   app/              granted in src/runtime.rs, or a ke
 ```
 app/     the root actor: the tree above, and restarts
 rules/   packs-rules, a package: the events, which count, what a name means, the sync policy
-bytes/   packs-bytes, a crate with no I/O: pieces, the two messages about them, whom to ask next
+bytes/   packs-bytes, a crate with no I/O: pieces, the messages about them, whom to ask next
 core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-peers, ntwk-causal, ntwk-client,
          ntwk-accepting and ntwk-quorum into one actor, with packs-bytes built in
 gateway/ what answers HTTP: composed with reads/ into an actor of its own
@@ -201,7 +223,8 @@ reads/   packs-reads, a package: the five things the gateway can ask of the core
 src/     the host: runtime.rs (the runtime and the root), lib.rs (App: running it, calling the core),
          main.rs (keep), oneshot.rs (the commands), names.rs
 tests/   rules.rs, what counts and what's final, in several orders; core.rs, apps syncing, and peers that lie;
-         commands.rs, the binary's commands, two keepers, one that serves over HTTP, and three nodes that are a quorum; app.rs, the app from its wasms;
+         commands.rs, the binary's commands, two keepers, one that serves over HTTP, one that does from a store,
+         and three nodes that are a quorum; app.rs, the app from its wasms;
          release.sh, a release's files, got as examples/keep.toml says, under a keeper
 ```
 

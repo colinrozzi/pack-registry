@@ -79,6 +79,9 @@ exports {
     // the same, and with where to serve what's released, read-only and to anyone, over HTTP (gateway/gateway.pact): an
     // address. "": nowhere, as with setup
     ntwk:packs/app.setup-with-gateway: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string, serve: string) -> result<string, string>,
+    // the same, and with where this machine's node of a store ntwk syncs (github.com/colinrozzi/store-ntwk), an address: what's
+    // released goes in it, and is got from it. "": there's none. `serve` may be "" too
+    ntwk:packs/app.setup-with-store: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string, serve: string, store: string) -> result<string, string>,
     // setup for a host that has no ntwk-node or packs-core built in: with the wasm of each, which it's
     // started again from too. Whoever calls has found them (by their pack: names, say)
     ntwk:packs/app.setup-from: func(node: string, bytes: string, sync: string, key-name: string, node-manifest: string, node-wasm: list<u8>, core-wasm: list<u8>) -> result<string, string>,

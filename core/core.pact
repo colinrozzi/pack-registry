@@ -170,6 +170,13 @@ imports {
         read-file: func(path: string) -> result<list<u8>, filesystem-error>,
         write-file-durable: func(path: string, content: list<u8>) -> result<_, filesystem-error>,
     }
+    // to the store of this machine, if it's told of one: ntwk-peers has the other connections
+    theater:simple/tcp {
+        connect-async: func(address: string) -> result<string, string>,
+        set-active: func(connection-id: string, mode: string) -> result<_, string>,
+        send: func(connection-id: string, data: list<u8>) -> result<u64, string>,
+        close: func(connection-id: string) -> result<_, string>,
+    }
     ntwk:packs/rules {
         setup: func(node: string, watcher: string) -> result<string, string>,
         me: func() -> string,
@@ -260,6 +267,9 @@ exports {
 
     // for its host: once, the node and where to listen for peers (answers my key); then peers
     ntwk:packs/peers.setup: func(node: string, listen: string) -> result<string, string>,
+    // where this machine's node of a store ntwk syncs (github.com/colinrozzi/store-ntwk): what's released goes in it, once
+    // its bytes are here, and a piece that isn't here is asked of it first
+    ntwk:packs/peers.store: func(address: string) -> result<_, string>,
     ntwk:packs/peers.add-peer: func(address: string) -> result<_, string>,
     ntwk:packs/peers.tick: func() -> result<_, string>,
     ntwk:packs/peers.connected: func() -> result<list<connected>, string>,

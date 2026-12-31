@@ -11,9 +11,17 @@
 
     # What runs the app on a machine: only the tests use it
     keeper.url = "github:colinrozzi/keeper";
+
+    # What keeps packs' bytes on more than one machine: only the tests use it. A keeper has one ntwk-node, so with this
+    # ntwk; if Nix says store-ntwk has two different ntwks, that has to take the newer one first
+    store-ntwk = {
+      url = "github:colinrozzi/store-ntwk";
+      inputs.ntwk.follows = "ntwk";
+      inputs.keeper.follows = "keeper";
+    };
   };
 
-  outputs = { self, nixpkgs, ntwk, keeper, ... }:
+  outputs = { self, nixpkgs, ntwk, keeper, store-ntwk, ... }:
     let
       inherit (nixpkgs) lib;
       eachSystem = f: lib.genAttrs (lib.attrNames ntwk.packages) (system:
@@ -178,10 +186,14 @@
           # what build.sh needs
           default = shell { };
 
-          # and what the tests need besides: a keeper, and the app for it, as nix builds it from here
+          # and what the tests need besides: a keeper, and the app for it, as nix builds it from here; and a store
+          # ntwk's app, its commands, and its part of a keeper's list
           test = shell {
             KEEPER = lib.getExe keeper.packages.${system}.default;
             PACKS_APP = "${self.packages.${system}.app}";
+            STORE_APP = "${store-ntwk.packages.${system}.app}";
+            STORE_NTWK = lib.getExe store-ntwk.packages.${system}.default;
+            STORE_KEEP = "${store-ntwk}/examples/keep.toml";
           };
 
           # and what CI compiles with: tools/ci-target.sh puts the host's dependencies, compiled, in target/, and

@@ -214,7 +214,36 @@
           "ntwk",
           "nixpkgs"
         ],
-        "ntwk": "ntwk_3"
+        "ntwk": "ntwk_3",
+        "store-ntwk": "store-ntwk"
+      }
+    },
+    "store-ntwk": {
+      "inputs": {
+        "keeper": [
+          "keeper"
+        ],
+        "nixpkgs": [
+          "store-ntwk",
+          "ntwk",
+          "nixpkgs"
+        ],
+        "ntwk": [
+          "ntwk"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798697493,
+        "narHash": "sha256-MCWq0RQFKrKjx6Ah6j3SQy6+bdgSr0boYig4L3xj1QA=",
+        "owner": "colinrozzi",
+        "repo": "store-ntwk",
+        "rev": "0ea6e3951322ed32aff7268ac3836ca93edbdb27",
+        "type": "github"
+      },
+      "original": {
+        "owner": "colinrozzi",
+        "repo": "store-ntwk",
+        "type": "github"
       }
     },
     "systems": {

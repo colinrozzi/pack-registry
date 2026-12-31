@@ -268,3 +268,25 @@ doesn't run `build.sh`, which is for working here. A cache that's down or refuse
 doesn't fail it.
 
 *Compile each thing once: asked for in ticket t-980a69b23f45. How: decided in building, there.*
+
+## Packs' bytes are kept in a store ntwk
+
+A node that's told of a store node on its machine puts every release in it whose bytes it has, and asks it first for a piece
+it hasn't got. [store-ntwk](https://github.com/colinrozzi/store-ntwk) keeps them on n of its members.
+
+**Why:** a final release whose only copy was on the Mac couldn't be served while that was away (t-e82d8c). Colin, 2026-12-30: "I
+don't think we keep things on its original node, I think we should distribute them around the ntwk, because for example my
+computer the mac will come and go".
+
+**So:** which machine released a pack doesn't matter to who gets it, once the store has it.
+
+*That they go in it, and the gateway gets them from it: store-ntwk's docs/design.md, which Colin read and approved on
+2026-12-31. What follows: decided in building, ticket t-38c35387f101.*
+
+- **It's another app of the keeper's, reached at an address.** Not a child of this one: other apps are to keep bytes in it too,
+  and two store nodes on a machine would be two copies on one disk. The packs core connects to where it syncs, and
+  speaks the words this app's nodes use for pieces, and two more. The keeper isn't changed.
+- **The store isn't trusted**, no more than a peer: each piece is checked against its release.
+- **Without it, all is as before.** One that's down is tried again, and peers are asked. A list from before this needs no change.
+- **A pack's bytes stay in this app's folder too.** So a machine that has both has them twice. That's simple, and packs are
+  small; dropping them here is for when something has to be dropped.

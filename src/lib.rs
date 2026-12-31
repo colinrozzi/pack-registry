@@ -190,12 +190,14 @@ pub struct Options {
     pub peers_dir: Option<PathBuf>,
     /// who it writes as, if not as you
     pub identity: Option<Identity>,
+    /// where this machine's node of a store ntwk syncs, for what's released to be kept in it, or ""
+    pub store: String,
 }
 
 impl Options {
     /// Your keys, listed in [`default_peers_dir`]
     pub fn new(home: impl Into<PathBuf>, sync: String) -> Self {
-        Options { home: home.into(), keys: ntwk_host::default_keys(), sync, peers_dir: Some(default_peers_dir()), identity: None }
+        Options { home: home.into(), keys: ntwk_host::default_keys(), sync, peers_dir: Some(default_peers_dir()), identity: None, store: String::new() }
     }
 }
 
@@ -297,8 +299,8 @@ impl App {
         let runtime = runtime::start(&home, &opts.keys, listen.clone(), logs)?;
         let root = runtime.spawn_root(&home, listen, also).await?;
         let folder = |p: PathBuf| s(&p.to_string_lossy());
-        let setup = vec![folder(own.join("node")), folder(home.join("bytes")), s(&opts.sync), s(also.unwrap_or("")), s(ntwk_host::NODE_MANIFEST)];
-        runtime::call(&root, "ntwk:packs/app.setup", setup).await?;
+        let setup = vec![folder(own.join("node")), folder(home.join("bytes")), s(&opts.sync), s(also.unwrap_or("")), s(ntwk_host::NODE_MANIFEST), s(""), s(&opts.store)];
+        runtime::call(&root, "ntwk:packs/app.setup-with-store", setup).await?;
         let unlisted = opts.sync.ends_with(":0");
         let list_in = if unlisted { None } else { opts.peers_dir.clone() };
         let discovery = ntwk_syncer::discover(root.clone(), "ntwk:packs/peers", opts.sync.clone(), list_in)?;

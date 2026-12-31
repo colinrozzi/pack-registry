@@ -1,6 +1,6 @@
 //! Finding pieces among peers that don't have them, send something else, go, or never answer
 
-use packs_bytes::{ask, bytes, sha256, Do, Frame, Frames, Offered, Seeking, PIECE};
+use packs_bytes::{ask, bytes, kept, put, sha256, Do, Frame, Frames, Offered, Seeking, PIECE};
 
 fn peers(all: &[&str]) -> impl Fn(&str) -> Vec<String> {
     let all: Vec<String> = all.iter().map(|x| x.to_string()).collect();
@@ -196,4 +196,14 @@ fn a_peer_is_asked_what_it_offers_one_at_a_time_and_again_if_it_couldnt_say() {
     o.offered("a", vec![x]);
     o.closed("a");
     assert!(o.free().is_empty());
+}
+
+/// In a store's words (store-ntwk's bytes/src/lib.rs)
+#[test]
+fn a_store_is_told_and_says_what_it_keeps() {
+    let (h, p) = (sha256(b"all"), [sha256(b"a"), sha256(b"b")]);
+    let said = format!("put {h} 65537 {} {}", p[0], p[1]);
+    assert_eq!(put(&h, 65537, &p), format!("{}\n{said}", said.len()).into_bytes());
+    assert_eq!(Frames::default().take(&kept(&h)), [Frame::Kept { hash: h }]);
+    assert_eq!(Frames::default().take(b"6\nkept x"), [Frame::Other(b"6\nkept x".to_vec())]);
 }
