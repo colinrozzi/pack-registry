@@ -22,7 +22,7 @@ for d in rules core app reads gateway; do
     (cd $d && cargo build -q --release --target wasm32-unknown-unknown)
 done
 mkdir -p build
-ntwk-compose -o build/packs-core.wasm core/target/$out/packs_core.wasm rules/target/$out/packs_rules.wasm "$NTWK_WASMS/ntwk-sync.wasm" "$NTWK_WASMS/ntwk-causal.wasm" "$NTWK_WASMS/ntwk-client.wasm" "$NTWK_WASMS/ntwk-accepting.wasm" "$NTWK_WASMS/ntwk-quorum.wasm"
+ntwk-compose -o build/packs-core.wasm core/target/$out/packs_core.wasm rules/target/$out/packs_rules.wasm "$NTWK_WASMS/ntwk-sync.wasm" "$NTWK_WASMS/ntwk-peers.wasm" "$NTWK_WASMS/ntwk-causal.wasm" "$NTWK_WASMS/ntwk-client.wasm" "$NTWK_WASMS/ntwk-accepting.wasm" "$NTWK_WASMS/ntwk-quorum.wasm"
 ntwk-compose -o build/packs-gateway.wasm gateway/target/$out/packs_gateway.wasm reads/target/$out/packs_reads.wasm
 cargo build -q --release
 echo "built target/release/pack-registry"
