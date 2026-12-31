@@ -2,7 +2,7 @@
 # time. Its files are a release's, and need no Nix. Put them where `package` says, as the user the keeper runs
 # as (without sha256sum, `shasum -a 256`):
 #
-#   from=https://github.com/colinrozzi/pack-registry/releases/download/v0.1.2
+#   from=https://github.com/colinrozzi/pack-registry/releases/download/v0.1.3
 #   files='{packs-app.wasm,packs-core.wasm,ntwk-node.wasm,ntwk-node.toml}'
 #   mkdir -p ~/.local/share/keeper/packages/packs
 #   cd ~/.local/share/keeper/packages/packs
@@ -15,7 +15,7 @@
 #
 #   curl -fL --fail-early --remote-name-all "$from/packs-gateway.wasm" "$from/packs-gateway.wasm.sha256" && sha256sum -c packs-gateway.wasm.sha256
 #
-# which releases after v0.1.2 have, and these in place of the lines below. It serves on that address, here:
+# which releases from v0.1.3 have, and these in place of the lines below. It serves on that address, here:
 #
 #  spawns = ["ntwk-node", "packs-core", "packs-gateway"]
 #  call = "ntwk:packs/app.setup-with-gateway"
