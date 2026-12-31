@@ -186,11 +186,11 @@ Decided in building, there:
 `packs-gateway` runs beside the node and the core. The app spawns it, only when it's told where to serve, and gives it the
 core's id. It ends with the app.
 
-**Why:** what reads requests from the internet mustn't be able to sign or write.
-
-*Colin, 2026-12-30 (ticket t-ce2841d534be).*
+*An actor beside the node, between HTTP and it: Colin, 2026-12-30 (ticket t-ce2841d534be).*
 
 Decided in building, there:
+
+- **Why its own actor:** what reads requests from the internet mustn't be able to sign or write.
 
 - **Least privilege.** It may listen on the one address, call other actors, and have a timer. It has no keys, no files, and
   nowhere to connect to.
