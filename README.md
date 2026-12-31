@@ -194,7 +194,7 @@ packs-app                   app/              granted in src/runtime.rs, or a ke
 app/     the root actor: the tree above, and restarts
 rules/   packs-rules, a package: the events, which count, what a name means, the sync policy
 bytes/   packs-bytes, a crate with no I/O: pieces, the two messages about them, whom to ask next
-core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-causal, ntwk-client,
+core/    the packs core's entry: composed with packs-rules, ntwk-sync, ntwk-peers, ntwk-causal, ntwk-client,
          ntwk-accepting and ntwk-quorum into one actor, with packs-bytes built in
 gateway/ what answers HTTP: composed with reads/ into an actor of its own
 reads/   packs-reads, a package: the five things the gateway can ask of the core
