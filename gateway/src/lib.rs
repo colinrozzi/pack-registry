@@ -33,7 +33,7 @@ fn tcp_set_active(conn: String, mode: String) -> Result<(), String>;
 #[import(module = "theater:simple/tcp", name = "set-write-timeout")]
 fn tcp_set_write_timeout(ms: u64) -> Result<(), String>;
 #[import(module = "theater:simple/tcp", name = "send")]
-fn tcp_send(conn: String, data: Vec<u8>) -> Result<u64, String>;
+fn tcp_send(conn: String, data: Value) -> Result<u64, String>;
 #[import(module = "theater:simple/tcp", name = "close")]
 fn tcp_close(conn: String) -> Result<(), String>;
 
@@ -371,13 +371,13 @@ fn turn(id: &str, conn: Conn, ask: bool) -> Option<Conn> {
     let data = match parts.pop_front() {
         Some(Part::Text(data)) => data,
         Some(Part::Piece(hash, chunked)) => {
-            let Some(Value::List { items, .. }) = ok(reads_piece(hash.clone())) else {
+            let Some(piece) = ok(reads_piece(hash.clone())).and_then(|v| v.as_bytes().map(|b| b.into_owned())) else {
                 // what was sent can't be taken back: it breaks off
                 drop_conn(id, &format!("piece {} can't be read", hash));
                 return None;
             };
-            let mut data = if chunked { format!("{:x}\r\n", items.len()).into_bytes() } else { Vec::new() };
-            data.extend(items.iter().filter_map(|b| if let Value::U8(b) = b { Some(*b) } else { None }));
+            let mut data = if chunked { format!("{:x}\r\n", piece.len()).into_bytes() } else { Vec::new() };
+            data.extend(piece);
             if chunked {
                 data.extend(b"\r\n");
             }
@@ -386,7 +386,7 @@ fn turn(id: &str, conn: Conn, ask: bool) -> Option<Conn> {
         None => Vec::new(),
     };
     if !data.is_empty() {
-        if let Err(e) = tcp_send(id.to_string(), data) {
+        if let Err(e) = tcp_send(id.to_string(), Value::Bytes(data)) {
             drop_conn(id, &e);
             return None;
         }

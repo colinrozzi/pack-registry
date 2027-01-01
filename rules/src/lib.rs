@@ -30,7 +30,7 @@ pack_types!(file = "rules.pact");
 #[import(module = "theater:simple/self", name = "log")]
 fn log(msg: String);
 #[import(module = "theater:simple/keys", name = "sign")]
-fn key_sign(name: String, data: Vec<u8>) -> Result<String, String>;
+fn key_sign(name: String, data: Value) -> Result<String, String>;
 #[import(module = "theater:simple/random", name = "random-u64")]
 fn random_u64() -> u64;
 #[import(module = "theater:simple/timer", name = "now")]
@@ -43,9 +43,9 @@ fn node_use(node: String) -> Result<(), String>;
 #[import(module = "ntwk:client/node", name = "key")]
 fn node_key(name: String) -> Result<String, String>;
 #[import(module = "ntwk:client/node", name = "publish")]
-fn node_publish(key: String, sm: Value, parents: Vec<String>, body: Vec<u8>) -> Result<String, String>;
+fn node_publish(key: String, sm: Value, parents: Vec<String>, body: Value) -> Result<String, String>;
 #[import(module = "ntwk:client/node", name = "admit")]
-fn node_admit(file: Vec<u8>) -> Result<String, String>;
+fn node_admit(file: Value) -> Result<String, String>;
 #[import(module = "ntwk:client/node", name = "files")]
 fn node_files(ids: Vec<String>) -> Value;
 #[import(module = "ntwk:client/node", name = "events")]
@@ -61,7 +61,7 @@ fn write_accepts(input: String, rules: String, events: Value) -> Result<String, 
 #[import(module = "ntwk:accepting/output", name = "id")]
 fn output(input: String, rules: String) -> Result<String, String>;
 #[import(module = "ntwk:quorum/rule", name = "named")]
-fn quorum_named(body: Vec<u8>) -> Value;
+fn quorum_named(body: Value) -> Value;
 #[import(module = "ntwk:quorum/rule", name = "outputs")]
 fn quorum_outputs(input: String, rules: String) -> Value;
 #[import(module = "ntwk:accepting/output", name = "accepted")]
@@ -71,9 +71,9 @@ fn quorum_final(input: String, rules: String) -> Value;
 #[import(module = "ntwk:quorum/rule", name = "write")]
 fn quorum_write(input: String, rules: String) -> Result<String, String>;
 #[import(module = "ntwk:client/events", name = "read")]
-fn read_event(text: Vec<u8>) -> Value;
+fn read_event(text: Value) -> Value;
 #[import(module = "ntwk:client/events", name = "notification")]
-fn notification(message: Vec<u8>) -> Value;
+fn notification(message: Value) -> Value;
 #[import(module = "ntwk:causal/delivery", name = "take")]
 fn causal_take(ntwk: String, events: Value) -> Value;
 
@@ -479,7 +479,7 @@ fn texts(v: Option<&Value>) -> Vec<String> {
 }
 
 fn as_bytes(v: Option<&Value>) -> Vec<u8> {
-    v.map(|l| items(l).iter().filter_map(|x| if let Value::U8(b) = x { Some(*b) } else { None }).collect()).unwrap_or_default()
+    v.and_then(Value::as_bytes).unwrap_or_default().into_owned()
 }
 
 /// The ok of a result value
@@ -603,7 +603,7 @@ fn says(body: &str) -> Option<Says> {
 
 /// The members a genesis's body names, if any
 fn quorum(body: &str) -> Result<Option<Members>, String> {
-    let named = ok(quorum_named(body.as_bytes().to_vec()))?;
+    let named = ok(quorum_named(Value::Bytes(body.as_bytes().to_vec())))?;
     let Value::Option { value: Some(q), .. } = named else { return Ok(None) };
     let threshold = if let Some(Value::U32(k)) = field(&q, "threshold") { *k } else { 0 };
     Ok(Some(Members { threshold, keys: texts(field(&q, "members")).iter().map(|k| bare(ED25519, k).to_string()).collect() }))
@@ -697,7 +697,7 @@ fn publish(key: &str, ntwk: Option<&str>, parents: Vec<String>, body: String) ->
     let (kind, rest) = body.split_once('\n').unwrap_or((&body, ""));
     let body = format!("{}\ntime {}\n{}", kind, clock(), rest);
     let sm = Value::Option { inner_type: ValueType::String, value: ntwk.map(|c| Box::new(Value::String(format!("{}{}", ID, c)))) };
-    node_publish(signer(key).to_string(), sm, named(parents), body.into_bytes()).map(|id| bare(ID, &id).to_string())
+    node_publish(signer(key).to_string(), sm, named(parents), Value::Bytes(body.into_bytes())).map(|id| bare(ID, &id).to_string())
 }
 
 /// A packs ntwk's heads, to be a new event's parents, if `may` has nothing against it: given the ntwk, who
@@ -1089,12 +1089,12 @@ fn genesis(ntwk: String) -> Value {
     let files = if here { ok(node_files(named([ntwk]))).ok() } else { None };
     // after its signature
     let text = files.as_ref().and_then(|f| items(f).first()).and_then(|f| as_bytes(field(f, "file")).get(64..).map(|t| t.to_vec()));
-    let bytes = |t: Vec<u8>| Box::new(Value::List { elem_type: ValueType::U8, items: t.into_iter().map(Value::U8).collect() });
+    let bytes = |t: Vec<u8>| Box::new(Value::Bytes(t));
     Value::Option { inner_type: ValueType::List(Box::new(ValueType::U8)), value: text.map(bytes) }
 }
 
 #[export(name = "ntwk:packs/rules.join")]
-fn join(genesis: Vec<u8>) -> bool {
+fn join(genesis: Value) -> bool {
     let Some(e) = ok(read_event(genesis)).ok().filter(|_| STATE.is_set()).map(|e| read(&e)) else { return false };
     let named = matches!(&e.says, Says::Packs { quorum: Some(m), .. } if e.id == e.ntwk && STATE.with(|st| m.keys.contains(&st.node)));
     if named {
@@ -1189,7 +1189,7 @@ fn settle(ntwk: &str) {
 }
 
 #[export(name = "ntwk:packs/rules.noted")]
-fn noted(msg: Vec<u8>) -> Value {
+fn noted(msg: Value) -> Value {
     let answer = |events: Vec<Value>, policy: bool| rec("noted", vec![("events", list("stored-event", events)), ("policy", Value::Bool(policy))]);
     let none = || answer(Vec::new(), false);
     if !STATE.is_set() {
@@ -1296,7 +1296,7 @@ fn app_key() -> String {
 }
 
 #[export(name = "ntwk:sync/app.sign")]
-fn app_sign(data: Vec<u8>) -> Result<Vec<u8>, String> {
+fn app_sign(data: Value) -> Result<Vec<u8>, String> {
     let sig = key_sign(KEY.to_string(), data)?;
     unhex(&sig).filter(|b| b.len() == 64).ok_or_else(|| "sign: not 64 bytes".to_string())
 }
@@ -1400,7 +1400,7 @@ fn app_in_scopes(scopes: Vec<String>, ids: Vec<String>) -> Vec<String> {
 }
 
 #[export(name = "ntwk:sync/app.scopes-of")]
-fn app_scopes_of(t: Vec<u8>) -> Vec<String> {
+fn app_scopes_of(t: Value) -> Vec<String> {
     match ok(read_event(t)) {
         Ok(e) => vec![read(&e).ntwk],
         Err(_) => Vec::new(),
@@ -1422,6 +1422,6 @@ fn app_get(ids: Vec<String>) -> Value {
 }
 
 #[export(name = "ntwk:sync/app.admit")]
-fn app_admit(file: Vec<u8>) -> Result<String, String> {
+fn app_admit(file: Value) -> Result<String, String> {
     node_admit(file).map(|id| bare(ID, &id).to_string())
 }
