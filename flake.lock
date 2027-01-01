@@ -233,11 +233,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798697493,
-        "narHash": "sha256-MCWq0RQFKrKjx6Ah6j3SQy6+bdgSr0boYig4L3xj1QA=",
+        "lastModified": 1798774077,
+        "narHash": "sha256-JDigtZAiC9tj6Z5tX6fsiKFgcPPLbVaLLfNTBjq82IM=",
         "owner": "colinrozzi",
         "repo": "store-ntwk",
-        "rev": "0ea6e3951322ed32aff7268ac3836ca93edbdb27",
+        "rev": "2e625d96f7e312f0e1ddd2d4015ef59c173eb9cf",
         "type": "github"
       },
       "original": {
