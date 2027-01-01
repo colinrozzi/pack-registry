@@ -84,7 +84,8 @@
         rec {
           # The app without its host, for another to run it (a keeper): its root, packs-app.wasm; the
           # packages that spawns, each by its file's name; and the manifest its node runs with, which
-          # its setup takes. No binary, so no check that Cargo.lock has the same ntwk
+          # its setup takes. No check here that Cargo.lock has the same ntwk: with
+          # tools/local-deps.sh on, or in a flake that has this one follow its ntwk, it needn't. A release has to
           app = pkgs.runCommand "packs-app" { nativeBuildInputs = [ ntwkPkgs.ntwk-compose ]; } ''
             mkdir $out
             cp ${wasm "app"}/packs_app.wasm $out/packs-app.wasm
@@ -138,7 +139,7 @@
           };
 
           # What a release has (.github/workflows/release.yml): the app's files, each with its .sha256
-          release = pkgs.runCommand "packs-release" { } ''
+          release = if mismatch != "" then throw mismatch else pkgs.runCommand "packs-release" { } ''
             install -Dm644 -t $out ${app}/*
             cd $out
             for f in *; do sha256sum $f > $f.sha256; done

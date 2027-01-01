@@ -10,7 +10,7 @@ description = "A packs ntwk's rules, as a packr package: its events, which count
 crate-type = ["cdylib"]
 
 [dependencies]
-packr-guest = "0.24"
+packr-guest = "0.26"
 theater-guest = { git = "https://github.com/colinrozzi/theater", branch = "main" }
 
 [profile.release]
